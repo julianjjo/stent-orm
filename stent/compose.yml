@@ -1,10 +1,13 @@
 # Tests the ORM against throwaway servers. Nothing is published to the host or kept on disk.
 name: stent-orm
 services:
+  # Not in UTC, to check that the drivers do not depend on it.
   mysql:
     extends: { file: ../prototype/compose.yml, service: mysql }
+    command: --default-time-zone=-05:00
   postgres:
     extends: { file: ../prototype/compose.yml, service: postgres }
+    command: -c timezone=America/Bogota
   test:
     build: ../prototype
     image: stent-orm-test

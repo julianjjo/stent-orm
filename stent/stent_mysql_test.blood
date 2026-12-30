@@ -66,8 +66,14 @@ fn every_integer_type_is_read_whole() {
 fn a_value_that_would_be_changed_is_an_error() {
     let mut db: Mysql = connected();
     expect_rows(&mut db, "SELECT CAST(18446744073709551615 AS UNSIGNED)", "mismatch");
-    expect_rows(&mut db, "SELECT x'00'", "mismatch");
-    expect_rows(&mut db, "SELECT NOW()", "mismatch");
+    expect_rows(&mut db, "SELECT CURTIME()", "mismatch");
+    expect_rows(&mut db, "SELECT CAST('9223372036854775808' AS DECIMAL(30))", "mismatch");
+    // MySQL accepts it when it is not in strict mode.
+    contract.sql(&mut db as &mut dyn Database, "SET sql_mode = ''");
+    contract.sql(&mut db as &mut dyn Database, "CREATE TEMPORARY TABLE z(a DATE, b DATETIME)");
+    contract.sql(&mut db as &mut dyn Database, "INSERT INTO z VALUES ('0000-00-00', '0000-00-00')");
+    expect_rows(&mut db, "SELECT a FROM z", "mismatch");
+    expect_rows(&mut db, "SELECT b FROM z", "mismatch");
     assert_eq_usize(expect_rows(&mut db, "SELECT 1", "ok").len(), 1);
     // A statement without rows.
     assert_eq_usize(expect_rows(&mut db, "DO 0", "ok").len(), 0);
