@@ -1,0 +1,100 @@
+// One of several processes that try to use the same codes at the same time. Run by
+// stent/otp_race.sh, which checks that each code was used exactly once.
+//
+//     otp_race sqlite|mysql|postgres setup|<worker number> <codes>
+
+mod stent;
+mod stent_sqlite;
+mod stent_mysql;
+mod stent_postgres;
+mod otp;
+use stent.{Database, DbError, Value, text, all};
+use stent_sqlite.{Sqlite};
+use stent_mysql.{Mysql};
+use stent_postgres.{Postgres};
+use otp.{Code, Login};
+
+bridge "C" Os { fn usleep(us: u32) -> i32; }
+
+fn must(db: &mut dyn Database, r: Result<i64, DbError>) {
+    match r {
+        Result.Ok(_) => {}
+        Result.Err(_) => { println_str(db.message().as_str()); panic("setup failed") }
+    }
+}
+
+fn run_sql(db: &mut dyn Database, sql: &str) {
+    let none: Vec<Value> = Vec.new();
+    let r: Result<i64, DbError> = db.execute(sql, &none);
+    must(db, r);
+}
+
+fn setup(db: &mut dyn Database, codes: i64) {
+    run_sql(db, "DROP TABLE IF EXISTS otp_codes");
+    run_sql(db, "DROP TABLE IF EXISTS otp_logins");
+    run_sql(db, "CREATE TABLE otp_codes(id BIGINT PRIMARY KEY, used BIGINT NOT NULL)");
+    // No unique key, so that a code used twice would show up here instead of failing.
+    run_sql(db, "CREATE TABLE otp_logins(code_id BIGINT NOT NULL, worker BIGINT NOT NULL)");
+    let mut i: i64 = 1;
+    while i <= codes {
+        let c: Code = Code { id: i, used: 0 };
+        let r: Result<i64, DbError> = stent.insert(db, &c);
+        must(db, r);
+        i = i + 1;
+    }
+}
+
+fn work(db: &mut dyn Database, worker: i64, codes: i64) {
+    let mut wins: i64 = 0;
+    let mut i: i64 = 1;
+    while i <= codes {
+        // Half of the workers start from the end. On SQLite, whoever is ahead stays ahead, and
+        // would win every code.
+        let id: i64 = if worker % 2 == 0 { codes + 1 - i } else { i };
+        let l: Login = Login { code_id: id, worker: worker };
+        match otp.log_in(db, &l) {
+            Result.Ok(accepted) => { if accepted { wins = wins + 1; } }
+            Result.Err(_) => { println_str(db.message().as_str()); panic("login failed") }
+        }
+        i = i + 1;
+        // Lets the others take SQLite's only write lock.
+        Os.usleep(5000);
+    }
+    print_str("accepted ");
+    println_i64(wins);
+}
+
+fn go(db: &mut dyn Database, opened: Result<i64, DbError>) {
+    must(db, opened);
+    let codes: i64 = parse_i64(args_get(3));
+    if args_get(2) == "setup" { setup(db, codes); } else { work(db, parse_i64(args_get(2)), codes); }
+}
+
+fn parse_i64(s: &str) -> i64 {
+    let b: &[u8] = s.as_bytes();
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < b.len() { n = n * 10 + (b[i] as i64 - 48); i = i + 1; }
+    n
+}
+
+fn main() -> i32 {
+    let which: &str = args_get(1);
+    if which == "sqlite" {
+        let mut db: Sqlite = stent_sqlite.new();
+        let r: Result<i64, DbError> = db.open("race.db");
+        go(&mut db as &mut dyn Database, r);
+        db.close();
+    } else if which == "mysql" {
+        let mut db: Mysql = stent_mysql.new();
+        let r: Result<i64, DbError> = db.connect("mysql", 3306, "stent", "stent", "stent");
+        go(&mut db as &mut dyn Database, r);
+        db.close();
+    } else {
+        let mut db: Postgres = stent_postgres.new();
+        let r: Result<i64, DbError> = db.connect("");
+        go(&mut db as &mut dyn Database, r);
+        db.close();
+    }
+    0
+}

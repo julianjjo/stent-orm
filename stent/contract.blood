@@ -2,7 +2,7 @@
 // cannot drift apart. A new driver should pass it too.
 
 mod stent;
-use stent.{Database, DbError, Value, Model, Fields, Query, text, col, opt, all, eq, ne, lt, le, gt, ge, is_null, not_null};
+use stent.{Step, Database, DbError, Value, Model, Fields, Query, text, col, opt, all, eq, ne, lt, le, gt, ge, is_null, not_null};
 
 struct Item { id: i64, name: String, score: f64, note: Option<String>, order: Option<i32> }
 impl Model for Item {
@@ -142,6 +142,7 @@ pub fn run(db: &mut dyn Database) {
     println_str("errors"); errors(db);
     println_str("names"); names(db);
     println_str("mismatches"); mismatches(db);
+    println_str("transactions"); transactions(db);
 }
 
 fn table(db: &mut dyn Database) {
@@ -299,4 +300,60 @@ fn mismatches(db: &mut dyn Database) {
     expect_error(db, found(r2), "mismatch");
     let r3: Result<Vec<SmallId>, DbError> = stent.find(db, &all());
     expect_error(db, found(r3), "mismatch");
+}
+
+fn two_items(db: &mut dyn Database, id: &i64) -> Result<i64, DbError> {
+    let first: Item = item(*id, "one", 1.0);
+    let second: Item = item(*id + 1, "two", 1.0);
+    match stent.insert(db, &first) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    stent.insert(db, &second)
+}
+
+// Hides an error and says that all went well.
+fn careless(db: &mut dyn Database, id: &i64) -> Result<i64, DbError> {
+    let i: Item = item(*id, "careless", 1.0);
+    match stent.insert(db, &i) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    match stent.insert(db, &i) { Result.Ok(_) => panic("duplicate accepted"), Result.Err(_) => {} }
+    Result.Ok(1)
+}
+
+fn nested(db: &mut dyn Database, id: &i64) -> Result<i64, DbError> {
+    let i: Item = item(*id, "outer", 1.0);
+    match stent.insert(db, &i) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    stent.transaction(db, id, two_items)
+}
+
+// Returns more than a number.
+fn read_names(db: &mut dyn Database, q: &Query) -> Result<Vec<Name>, DbError> { stent.find(db, q) }
+
+fn transactions(db: &mut dyn Database) {
+    table(db);
+    let r1: Result<i64, DbError> = stent.transaction(db, &1i64, two_items);
+    assert_eq_i64(count(db, r1), 1);
+    let mut q: Query = all();
+    q.order_by("id");
+    expect_ids(db, &q, "1 2 ");
+    // The second insert fails, so the first one is undone, and the message is the insert's.
+    let r2: Result<i64, DbError> = stent.transaction(db, &0i64, two_items);
+    expect_error(db, r2, "duplicate");
+    expect_ids(db, &q, "1 2 ");
+    // What is committed is never less than what Ok says.
+    let r3: Result<i64, DbError> = stent.transaction(db, &10i64, careless);
+    let kept: bool = match r3 { Result.Ok(_) => true, Result.Err(_) => false };
+    expect_ids(db, &q, if kept { "1 2 10 " } else { "1 2 " });
+    // MySQL would commit the outer one.
+    let r4: Result<i64, DbError> = stent.transaction(db, &20i64, nested);
+    expect_error(db, r4, "other");
+    expect_ids(db, &q, if kept { "1 2 10 " } else { "1 2 " });
+    let r5: Result<i64, DbError> = db.transaction(Step.Commit);
+    expect_error(db, r5, "other");
+    let mut one: Query = all();
+    one.filter(eq("id", &1));
+    let r6: Result<Vec<Name>, DbError> = stent.transaction(db, &one, read_names);
+    match r6 { Result.Ok(v) => assert_eq_str(v[0].name.as_str(), "one"), Result.Err(_) => panic("find in a transaction") }
+    // The connection is not left inside a transaction.
+    let r7: Result<i64, DbError> = db.transaction(Step.Begin);
+    count(db, r7);
+    let r8: Result<i64, DbError> = db.transaction(Step.Rollback);
+    count(db, r8);
 }

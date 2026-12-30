@@ -1,0 +1,47 @@
+// One-time codes for a multi-factor login. The application code only sees `dyn Database`.
+
+mod stent;
+use stent.{Database, DbError, Model, Fields, Query, col, all, eq};
+
+pub struct Code { pub id: i64, pub used: i64 }
+
+impl Model for Code {
+    fn table(&self) -> &str { "otp_codes" }
+    fn map(&self, f: &mut Fields) -> Code { Code { id: col(f, "id", &self.id), used: col(f, "used", &self.used) } }
+}
+
+// The only column that using a code changes.
+pub struct UseCode { pub used: i64 }
+
+impl Model for UseCode {
+    fn table(&self) -> &str { "otp_codes" }
+    fn map(&self, f: &mut Fields) -> UseCode { UseCode { used: col(f, "used", &self.used) } }
+}
+
+pub struct Login { pub code_id: i64, pub worker: i64 }
+
+impl Model for Login {
+    fn table(&self) -> &str { "otp_logins" }
+    fn map(&self, f: &mut Fields) -> Login { Login { code_id: col(f, "code_id", &self.code_id), worker: col(f, "worker", &self.worker) } }
+}
+
+// Uses up a code and records the login, or does neither. False if the code was already used.
+// The check is in the UPDATE itself: reading the code first and updating it later would let two
+// requests read it unused.
+fn login_work(db: &mut dyn Database, login: &Login) -> Result<bool, DbError> {
+    let mut unused: Query = all();
+    unused.filter(eq("id", &login.code_id)).filter(eq("used", &0));
+    let use_it: UseCode = UseCode { used: 1 };
+    match stent.update(db, &use_it, &unused) {
+        Result.Ok(rows) => { if rows != 1 { return Result.Ok(false); } }
+        Result.Err(e) => { return Result.Err(e); }
+    }
+    match stent.insert(db, login) {
+        Result.Ok(_) => Result.Ok(true),
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+pub fn log_in(db: &mut dyn Database, login: &Login) -> Result<bool, DbError> {
+    stent.transaction(db, login, login_work)
+}

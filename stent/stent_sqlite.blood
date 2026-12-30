@@ -1,7 +1,7 @@
 // SQLite, through direct FFI calls to libsqlite3.
 
 mod stent;
-use stent.{Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of};
+use stent.{Step, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of};
 
 bridge "C" Sq {
     fn sqlite3_open(path: *const u8, db: *mut *mut u8) -> i32;
@@ -9,6 +9,7 @@ bridge "C" Sq {
     fn sqlite3_busy_timeout(db: *mut u8, ms: i32) -> i32;
     fn sqlite3_errmsg(db: *mut u8) -> *const u8;
     fn sqlite3_extended_errcode(db: *mut u8) -> i32;
+    fn sqlite3_get_autocommit(db: *mut u8) -> i32;
     fn sqlite3_changes(db: *mut u8) -> i32;
     fn sqlite3_total_changes(db: *mut u8) -> i32;
     fn sqlite3_prepare_v2(db: *mut u8, sql: *const u8, n: i32, st: *mut *mut u8, tail: *mut *mut u8) -> i32;
@@ -38,9 +39,10 @@ const TYPE_NULL: i32 = 5;
 pub struct Sqlite {
     db: *mut u8,
     error: String,
+    open: bool, // in a transaction, as far as the application knows
 }
 
-pub fn new() -> Sqlite { Sqlite { db: as_ptr(0), error: String.new() } }
+pub fn new() -> Sqlite { Sqlite { db: as_ptr(0), error: String.new(), open: false } }
 
 fn common_error(code: i32) -> DbError {
     // Extended codes: SQLITE_CONSTRAINT_PRIMARYKEY, _UNIQUE and _ROWID.
@@ -72,6 +74,7 @@ impl Sqlite {
     pub fn close(&mut self) {
         Sq.sqlite3_close(self.db);
         self.db = as_ptr(0);
+        self.open = false;
     }
 
     fn failed(&mut self) -> DbError {
@@ -88,6 +91,11 @@ impl Sqlite {
     fn prepare(&mut self, sql: &str, params: &Vec<Value>) -> Result<*mut u8, DbError> {
         let closed: bool = is_zero(self.db);
         if closed { return Result.Err(self.refuse(DbError.Connection, "not connected")); }
+        // Errors such as a full disk end the transaction, and what came next would be saved on
+        // its own.
+        if self.open && Sq.sqlite3_get_autocommit(self.db) != 0 {
+            return Result.Err(self.refuse(DbError.Other, "an error rolled back the transaction"));
+        }
         let mut st: *mut u8 = as_ptr(0);
         let mut tail: *mut u8 = as_ptr(0);
         let sql_nul: String = c_text(sql);
@@ -168,6 +176,26 @@ impl Database for Sqlite {
         // sqlite3_changes keeps the count of an earlier statement if this one changed nothing.
         if Sq.sqlite3_total_changes(self.db) == before { return Result.Ok(0); }
         Result.Ok(Sq.sqlite3_changes(self.db) as i64)
+    }
+
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+        let none: Vec<Value> = Vec.new();
+        match step {
+            Step.Rollback => {
+                self.open = false;
+                if !is_zero(self.db) && Sq.sqlite3_get_autocommit(self.db) != 0 { return Result.Ok(0); }
+            }
+            _ => {}
+        }
+        // IMMEDIATE takes the write lock now, waiting for it. By default it is taken at the first
+        // write, which fails at once if another connection wrote since the first read.
+        match self.execute(match step { Step.Begin => "BEGIN IMMEDIATE", Step.Commit => "COMMIT", Step.Rollback => "ROLLBACK" }, &none) {
+            Result.Ok(n) => {
+                self.open = match step { Step.Begin => true, _ => false };
+                Result.Ok(n)
+            }
+            Result.Err(e) => Result.Err(e),
+        }
     }
 
     fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
