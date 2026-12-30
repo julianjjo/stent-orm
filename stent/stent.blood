@@ -1,6 +1,11 @@
 // The ORM. It knows nothing about any particular model or database: a model is any struct that
 // implements Model, and a database is anything that implements Database.
 
+// The type parameters of this file, first of all. Blood numbers the names of each file in the order that
+// it finds them, and in a generic function it hides the function whose number, in another list, is
+// that of the type parameter (E0801). The first numbers are those of Blood's own types.
+enum TypeNames { T, M, I }
+
 bridge "C" Libc {
     fn calloc(n: usize, size: usize) -> *mut u8;
     fn free(p: *mut u8);
@@ -537,16 +542,28 @@ fn only_type<T>() -> &T {
 
 // ---- Queries ----
 
-// A condition on one column, made with the functions below.
-pub struct Condition {
+// What a row must meet, made with the functions below. It is written from left to right, so that a
+// condition made of others is just a longer list.
+pub struct Condition { parts: Vec<Part> }
+
+struct Part {
+    named: bool,        // false if there is no column, such as in a parenthesis
     column: String,
     test: String,
-    has_value: bool,
-    value: Value,
+    values: Vec<Value>, // one parameter each, separated by commas
+    after: String,
 }
 
+fn part(named: bool, column: &str, test: &str, values: Vec<Value>, after: &str) -> Condition {
+    let mut parts: Vec<Part> = Vec.new();
+    parts.push(Part { named: named, column: text(column), test: text(test), values: values, after: text(after) });
+    Condition { parts: parts }
+}
+fn plain(sql: &str) -> Condition { part(false, "", sql, Vec.new(), "") }
 fn compare(column: &str, sign: &str, v: Value) -> Condition {
-    Condition { column: text(column), test: text(sign), has_value: true, value: v }
+    let mut values: Vec<Value> = Vec.new();
+    values.push(v);
+    part(true, column, sign, values, "")
 }
 pub fn eq<T: Column>(column: &str, v: &T) -> Condition { compare(column, " = ", v.save()) }
 pub fn ne<T: Column>(column: &str, v: &T) -> Condition { compare(column, " <> ", v.save()) }
@@ -554,16 +571,60 @@ pub fn lt<T: Column>(column: &str, v: &T) -> Condition { compare(column, " < ", 
 pub fn le<T: Column>(column: &str, v: &T) -> Condition { compare(column, " <= ", v.save()) }
 pub fn gt<T: Column>(column: &str, v: &T) -> Condition { compare(column, " > ", v.save()) }
 pub fn ge<T: Column>(column: &str, v: &T) -> Condition { compare(column, " >= ", v.save()) }
-pub fn is_null(column: &str) -> Condition {
-    Condition { column: text(column), test: text(" IS NULL"), has_value: false, value: Value.Null }
+pub fn is_null(column: &str) -> Condition { part(true, column, " IS NULL", Vec.new(), "") }
+pub fn not_null(column: &str) -> Condition { part(true, column, " IS NOT NULL", Vec.new(), "") }
+
+// IN () is an error in MySQL and PostgreSQL.
+fn one_of(column: &str, values: Vec<Value>) -> Condition {
+    if values.len() == 0 { return plain("1 = 0"); }
+    part(true, column, " IN (", values, ")")
 }
-pub fn not_null(column: &str) -> Condition {
-    Condition { column: text(column), test: text(" IS NOT NULL"), has_value: false, value: Value.Null }
+// The column is one of the values. With an empty list, no row is.
+pub fn is_in<T: Column>(column: &str, list: &Vec<T>) -> Condition {
+    let mut values: Vec<Value> = Vec.new();
+    for v in list { values.push(v.save()); }
+    one_of(column, values)
+}
+
+// Always in parentheses: AND goes before OR, and without them `a AND b OR c` takes every row with c.
+pub fn or(a: Condition, b: Condition) -> Condition { group(a, " OR ", b) }
+// Only needed inside an or: the filters of a query are already joined with AND.
+pub fn and(a: Condition, b: Condition) -> Condition { group(a, " AND ", b) }
+
+fn group(a: Condition, word: &str, b: Condition) -> Condition {
+    let mut all: Condition = plain("(");
+    all.take(a);
+    all.take(plain(word));
+    all.take(b);
+    all.take(plain(")"));
+    all
+}
+
+impl Condition {
+    // Moves the parts of another one to the end of this one.
+    fn take(&mut self, from: Condition) {
+        let mut i: usize = 0;
+        while i < from.parts.len() { self.parts.push(from.parts[i]); i = i + 1; }
+        free_list(&from.parts);
+    }
+
+    fn clear(&mut self) {
+        let mut i: usize = 0;
+        while i < self.parts.len() {
+            let mut p: Part = self.parts[i];
+            free_shared(&p.column);
+            free_shared(&p.test);
+            free_shared(&p.after);
+            free_values(&mut p.values);
+            i = i + 1;
+        }
+        free_list(&self.parts);
+    }
 }
 
 struct Order { column: String, desc: bool }
 
-// Which rows, in which order. Conditions are joined with AND.
+// Which rows, in which order. The filters are joined with AND.
 pub struct Query {
     conditions: Vec<Condition>,
     order: Vec<Order>,
@@ -588,7 +649,12 @@ impl Query {
 
     // Gives back its memory, which Blood never does, and leaves it like all().
     pub fn clear(&mut self) {
-        for c in &self.conditions { free_shared(&c.column); free_shared(&c.test); free_value(&c.value); }
+        let mut i: usize = 0;
+        while i < self.conditions.len() {
+            let mut c: Condition = self.conditions[i];
+            c.clear();
+            i = i + 1;
+        }
         for o in &self.order { free_shared(&o.column); }
         free_list(&self.conditions);
         free_list(&self.order);
@@ -623,6 +689,9 @@ fn is_name(s: &str) -> bool {
     true
 }
 
+// How many values fit in one statement. SQLite can be built with another limit.
+pub fn max_params(d: &Dialect) -> usize { match d { Dialect.Sqlite => 32766, _ => 65535 } }
+
 impl Sql {
     fn clear(&mut self) { free_buffer(&self.out); self.out = String.new(); free_text(&mut self.refused); free_values(&mut self.params); }
 
@@ -631,18 +700,24 @@ impl Sql {
     // Quoted, so that a column can be called `order`. SQLite takes an unknown name in double
     // quotes as a string, and a typo would go unnoticed; with backticks it is an error.
     fn name(&mut self, s: &str) {
-        if !is_name(s) {
-            if self.refused.len() == 0 { self.refused = join("invalid name: ", s); }
-            return;
-        }
+        if !self.accepts(s) { return; }
         let quote: &str = match self.dialect { Dialect.Postgres => "\"", _ => "`" };
         self.out.push_str(quote);
         self.out.push_str(s);
         self.out.push_str(quote);
     }
 
+    fn accepts(&mut self, name: &str) -> bool {
+        if is_name(name) { return true; }
+        if self.refused.len() == 0 { self.refused = join("invalid name: ", name); }
+        false
+    }
+
     fn param(&mut self, v: &Value) {
         self.params.push(copy_value(v));
+        if self.params.len() == max_params(&self.dialect) + 1 && self.refused.len() == 0 {
+            self.refused = text("too many values for one statement");
+        }
         match self.dialect {
             Dialect.Postgres => {
                 self.out.push('$');
@@ -653,10 +728,10 @@ impl Sql {
     }
 
     // SQLite would compare decimals as text, where 9 is greater than 10.
-    fn is_text_order(&self, c: &Condition) -> bool {
-        let decimal: bool = match &c.value { Value.Decimal(_, _) => true, _ => false };
+    fn is_text_order(&self, c: &Part, v: &Value) -> bool {
+        let decimal: bool = match v { Value.Decimal(_, _) => true, _ => false };
         let sqlite: bool = match self.dialect { Dialect.Sqlite => true, _ => false };
-        decimal && sqlite && view(&c.test) != " = " && view(&c.test) != " <> "
+        decimal && sqlite && view(&c.test) != " = " && view(&c.test) != " <> " && view(&c.test) != " IN ("
     }
 
     fn conditions(&mut self, q: &Query) {
@@ -664,13 +739,21 @@ impl Sql {
         for c in &q.conditions {
             self.add(if first { " WHERE " } else { " AND " });
             first = false;
-            self.name(view(&c.column));
-            self.add(view(&c.test));
-            if c.has_value {
-                if self.is_text_order(c) { set_text(&mut self.refused, join("SQLite cannot tell which decimal is greater, in column ", view(&c.column))); }
-                self.param(&c.value);
-            }
+            for p in &c.parts { self.part(p); }
         }
+    }
+
+    fn part(&mut self, p: &Part) {
+        if p.named { self.name(view(&p.column)); }
+        self.add(view(&p.test));
+        let mut i: usize = 0;
+        while i < p.values.len() {
+            if i > 0 { self.add(", "); }
+            if self.is_text_order(p, &p.values[i]) { set_text(&mut self.refused, join("SQLite cannot tell which decimal is greater, in column ", view(&p.column))); }
+            self.param(&p.values[i]);
+            i = i + 1;
+        }
+        self.add(view(&p.after));
     }
 }
 
@@ -725,23 +808,177 @@ fn end(f: &mut Fields) {
 
 fn insert_fields(db: &mut dyn Database, table: &str, f: &mut Fields) -> Result<i64, DbError> {
     let mut sql: Sql = sql_new(db);
-    sql.add("INSERT INTO ");
-    sql.name(table);
-    let mut i: usize = 0;
-    while i < f.names.len() {
-        sql.add(if i == 0 { " (" } else { ", " });
-        sql.name(view(&f.names[i]));
-        i = i + 1;
-    }
-    i = 0;
-    while i < f.names.len() {
-        sql.add(if i == 0 { ") VALUES (" } else { ", " });
-        sql.param(&f.values[i]);
-        i = i + 1;
-    }
-    sql.add(")");
-    f.clear();
+    sql.insert_row(table, f, true);
     run(db, &mut sql)
+}
+
+impl Sql {
+    // The first row goes with the start of the statement. Frees what f saved.
+    fn insert_row(&mut self, table: &str, f: &mut Fields, first: bool) {
+        let mut i: usize = 0;
+        if first {
+            self.add("INSERT INTO ");
+            self.name(table);
+            while i < f.names.len() {
+                self.add(if i == 0 { " (" } else { ", " });
+                self.name(view(&f.names[i]));
+                i = i + 1;
+            }
+            self.add(") VALUES ");
+        } else { self.add(", "); }
+        i = 0;
+        while i < f.names.len() {
+            self.add(if i == 0 { "(" } else { ", " });
+            self.param(&f.values[i]);
+            i = i + 1;
+        }
+        self.add(")");
+        f.clear();
+    }
+}
+
+fn insert_id_fields(db: &mut dyn Database, table: &str, f: &mut Fields, id: &str) -> Result<i64, DbError> {
+    let mut sql: Sql = sql_new(db);
+    sql.insert_row(table, f, true);
+    match sql.dialect {
+        // It has no RETURNING, so its driver answers an INSERT with the AUTO_INCREMENT value.
+        Dialect.Mysql => { sql.accepts(id); }
+        _ => { sql.add(" RETURNING "); sql.name(id); }
+    }
+    ask_number(db, &mut sql, "the database gave no integer for column ", id)
+}
+
+// Runs the finished SQL, whose answer is one integer, and frees it.
+fn ask_number(db: &mut dyn Database, sql: &mut Sql, what: &str, name: &str) -> Result<i64, DbError> {
+    if sql.refused.len() > 0 {
+        let e: DbError = fail(db, DbError.BadQuery, view(&sql.refused), "");
+        sql.clear();
+        return Result.Err(e);
+    }
+    let answer: Result<Vec<Vec<Value>>, DbError> = db.query(view(&sql.out), &sql.params);
+    sql.clear();
+    match answer {
+        Result.Err(e) => Result.Err(e),
+        Result.Ok(rows) => {
+            let mut table: Vec<Vec<Value>> = rows;
+            let mut found: bool = false;
+            let mut n: i64 = 0;
+            if table.len() == 1 && table[0].len() == 1 {
+                match &table[0][0] { Value.Int(i) => { n = i; found = true; } _ => {} }
+            }
+            free_table(&mut table);
+            if !found { return Result.Err(fail(db, DbError.Mismatch, what, name)); }
+            Result.Ok(n)
+        }
+    }
+}
+
+// Inserts a model without its generated column, `id`, and returns the value that the database gave
+// it. It must be an integer.
+pub fn insert_id<M: Model>(db: &mut dyn Database, m: &M, id: &str) -> Result<i64, DbError> {
+    let f: &mut Fields = begin(true, false);
+    let _blank: M = m.map(f);
+    let r: Result<i64, DbError> = insert_id_fields(db, m.table(), f, id);
+    end(f);
+    r
+}
+
+struct Batch {
+    sql: Sql,
+    total: usize,   // rows to insert
+    waiting: usize, // rows in sql
+    done: i64,
+    began: bool,    // whether the transaction is ours
+    error: Option<DbError>,
+}
+
+fn new_batch(db: &mut dyn Database, total: usize) -> &mut Batch {
+    let mut home: Vec<Batch> = Vec.new();
+    home.push(Batch { sql: sql_new(db), total: total, waiting: 0, done: 0, began: false, error: Option.None });
+    keep(&home)
+}
+
+impl Batch {
+    fn is_fine(&self) -> bool { match &self.error { Option.None => true, _ => false } }
+
+    fn add(&mut self, db: &mut dyn Database, table: &str, f: &mut Fields) {
+        let cols: usize = if f.names.len() == 0 { 1 } else { f.names.len() };
+        let fit: usize = max_params(&self.sql.dialect) / cols;
+        if self.done == 0 && self.waiting == 0 && self.total > fit { self.start(db); }
+        self.sql.insert_row(table, f, self.waiting == 0);
+        self.waiting = self.waiting + 1;
+        if self.waiting >= fit { self.send(db); }
+    }
+
+    fn start(&mut self, db: &mut dyn Database) {
+        match db.transaction(Step.Begin) {
+            Result.Ok(_) => { self.began = true; }
+            Result.Err(e) => match e {
+                // Already in one: whoever began it undoes everything when it gets our error.
+                DbError.Other => {}
+                _ => { self.error = Option.Some(e); }
+            }
+        }
+    }
+
+    fn send(&mut self, db: &mut dyn Database) {
+        self.waiting = 0;
+        if !self.is_fine() { self.sql.clear(); return; }
+        match run(db, &mut self.sql) {
+            Result.Ok(n) => { self.done = self.done + n; }
+            Result.Err(e) => { self.error = Option.Some(e); }
+        }
+    }
+
+    fn finish(&mut self, db: &mut dyn Database) -> Result<i64, DbError> {
+        if self.waiting > 0 { self.send(db); }
+        if self.began && self.is_fine() {
+            match db.transaction(Step.Commit) { Result.Ok(_) => {} Result.Err(e) => { self.error = Option.Some(e); } }
+        }
+        match self.error {
+            Option.None => Result.Ok(self.done),
+            Option.Some(e) => { if self.began { undo(db); } Result.Err(e) }
+        }
+    }
+}
+
+// Inserts all the rows or, if there is an error, none, and returns how many. They go in as few
+// statements as the database allows, in a transaction if there are several.
+pub fn insert_many<M: Model>(db: &mut dyn Database, rows: &Vec<M>) -> Result<i64, DbError> {
+    let two: &WithNext<M> = only_type();
+    let size: u64 = size_before(&two.next);
+    enter();
+    let b: &mut Batch = new_batch(db, rows.len());
+    let mut i: usize = 0;
+    while i < rows.len() && b.is_fine() {
+        let f: &mut Fields = begin(true, false);
+        let m: &M = item(header(rows), i, size);
+        let _blank: M = m.map(f);
+        b.add(db, m.table(), f);
+        end(f);
+        i = i + 1;
+    }
+    let r: Result<i64, DbError> = b.finish(db);
+    forget(b);
+    leave();
+    r
+}
+
+// How many rows of a table meet the conditions of q.
+pub fn count(db: &mut dyn Database, table: &str, q: &Query) -> Result<i64, DbError> {
+    enter();
+    let r: Result<i64, DbError> = count_in(db, table, q);
+    leave();
+    r
+}
+
+fn count_in(db: &mut dyn Database, table: &str, q: &Query) -> Result<i64, DbError> {
+    if has_order(q) { return Result.Err(fail(db, DbError.BadQuery, "count takes no order or limit", "")); }
+    let mut sql: Sql = sql_new(db);
+    sql.add("SELECT COUNT(*) FROM ");
+    sql.name(table);
+    sql.conditions(q);
+    ask_number(db, &mut sql, "the database gave no count of ", table)
 }
 
 // Selects the columns of M, which can be a model or a DTO with only some of its columns.

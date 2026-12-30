@@ -1,0 +1,307 @@
+// Tests of stent_migrate.blood on the three databases. Run by prototype/unit.sh, which appends them
+// to it.
+mod stent_sqlite;
+mod stent_mysql;
+mod stent_postgres;
+mod contract;
+use stent_sqlite.{Sqlite};
+use stent_mysql.{Mysql};
+use stent_postgres.{Postgres};
+
+fn must(r: Result<i64, DbError>) { match r { Result.Ok(_) => {} Result.Err(e) => assert_eq_str(contract.error_name(e), "ok") } }
+fn sqlite() -> Sqlite { let mut db: Sqlite = stent_sqlite.new(); must(db.open(":memory:")); db }
+fn mysql(query: i64) -> Mysql {
+    let mut db: Mysql = stent_mysql.new();
+    db.set_timeouts(5, query);
+    must(db.connect("mysql", 3306, "stent", "stent", "stent"));
+    db
+}
+fn postgres(query: i64) -> Postgres {
+    let mut db: Postgres = stent_postgres.new();
+    db.set_timeouts(5, query);
+    must(db.connect(""));
+    db
+}
+
+// Each test runs in its own process, one after another, on databases that stay.
+fn clean(db: &mut dyn Database) {
+    contract.sql(db, "DROP TABLE IF EXISTS stent_migrations");
+    contract.sql(db, "DROP TABLE IF EXISTS mig_b");
+    contract.sql(db, "DROP TABLE IF EXISTS mig_a");
+}
+fn on_each(work: fn(&mut dyn Database)) {
+    let mut a: Sqlite = sqlite();
+    work(&mut a as &mut dyn Database);
+    let mut b: Mysql = mysql(60);
+    clean(&mut b as &mut dyn Database);
+    work(&mut b as &mut dyn Database);
+    clean(&mut b as &mut dyn Database);
+    let mut c: Postgres = postgres(60);
+    clean(&mut c as &mut dyn Database);
+    work(&mut c as &mut dyn Database);
+    clean(&mut c as &mut dyn Database);
+}
+fn is_mysql(db: &mut dyn Database) -> bool { number(db.dialect()) == 2 }
+
+fn applies(db: &mut dyn Database, m: &Migrations, want: i64) {
+    match run(db, m) {
+        Result.Ok(n) => assert_eq_i64(n, want),
+        Result.Err(_) => { println_str(db.message().as_str()); panic("the migrations failed") }
+    }
+}
+fn has(all: &str, part: &str) -> bool {
+    let a: &[u8] = all.as_bytes();
+    let b: &[u8] = part.as_bytes();
+    let mut i: usize = 0;
+    while i + b.len() <= a.len() {
+        let mut k: usize = 0;
+        while k < b.len() && a[i + k] == b[k] { k = k + 1; }
+        if k == b.len() { return true; }
+        i = i + 1;
+    }
+    false
+}
+fn fails(db: &mut dyn Database, m: &Migrations, kind: &str, part: &str) {
+    match run(db, m) {
+        Result.Ok(_) => panic("expected an error"),
+        Result.Err(e) => {
+            if !has(db.message().as_str(), part) { println_str(db.message().as_str()); panic("another message was expected"); }
+            assert_eq_str(contract.error_name(e), kind);
+        }
+    }
+}
+fn number_of(db: &mut dyn Database, sql: &str) -> i64 {
+    match ask_number(db, sql) { Result.Ok(n) => n, Result.Err(_) => { println_str(db.message().as_str()); panic("query failed") } }
+}
+
+fn first_two() -> Migrations {
+    let mut m: Migrations = new();
+    m.add("0001_a").sql("CREATE TABLE mig_a(id BIGINT PRIMARY KEY)").sql("INSERT INTO mig_a VALUES (1)");
+    m.add("0002_name").sql("ALTER TABLE mig_a ADD COLUMN name VARCHAR(20)");
+    m
+}
+
+fn in_order(db: &mut dyn Database) {
+    let mut m: Migrations = first_two();
+    applies(db, &m, 2);
+    applies(db, &m, 0);
+    m.add("0003_more").sql("INSERT INTO mig_a(id, name) VALUES (2, 'x')");
+    applies(db, &m, 1);
+    applies(db, &m, 0);
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM mig_a"), 2);
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM stent_migrations WHERE finished_at IS NOT NULL AND running = 0"), 3);
+    // An older version of the program still starts.
+    applies(db, &first_two(), 0);
+}
+#[test]
+fn each_one_is_applied_once_and_in_order() { on_each(in_order); }
+
+fn variants(db: &mut dyn Database) {
+    let mut m: Migrations = new();
+    m.add("0001_a").sqlite("CREATE TABLE mig_a(id INTEGER)").mysql("CREATE TABLE mig_a(id INT) ENGINE=InnoDB").postgres("CREATE TABLE mig_a(id INT)");
+    m.add("0002_type").mysql("ALTER TABLE mig_a MODIFY id BIGINT").postgres("ALTER TABLE mig_a ALTER id TYPE BIGINT");
+    applies(db, &m, 2);
+    applies(db, &m, 0);
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM mig_a"), 0);
+}
+#[test]
+fn a_statement_can_be_for_one_database() { on_each(variants); }
+
+fn halfway(last: &str) -> Migrations {
+    let mut m: Migrations = first_two();
+    m.add("0003_half").sql("INSERT INTO mig_a(id) VALUES (10)").sql(last).sql("INSERT INTO mig_a(id) VALUES (11)");
+    m.add("0004_after").sql("INSERT INTO mig_a(id) VALUES (12)");
+    m
+}
+fn fail_halfway(db: &mut dyn Database) {
+    let bad: Migrations = halfway("INSERT INTO mig_a(id) VALUES (1)");
+    let part: &str = if is_mysql(db) { "MySQL saved the statements before it" } else { "Nothing of this migration was saved" };
+    fails(db, &bad, "duplicate", part);
+    fails(db, &bad, "duplicate", "migration 0003_half: statement 2 of 3: ");
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM stent_migrations WHERE finished_at IS NOT NULL"), 2);
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM mig_a"), if is_mysql(db) { 2 } else { 1 });
+    // Once it is corrected, it goes on, and nothing is done twice.
+    applies(db, &halfway("INSERT INTO mig_a(id) VALUES (3)"), 2);
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM mig_a"), 5);
+}
+#[test]
+fn a_failure_halfway_stops_and_can_be_corrected() { on_each(fail_halfway); }
+
+#[test]
+fn what_mysql_already_saved_cannot_change() {
+    let mut c: Mysql = mysql(60);
+    let db: &mut dyn Database = &mut c as &mut dyn Database;
+    clean(db);
+    fails(db, &halfway("nonsense"), "other", "statement 2 of 3");
+    let mut m: Migrations = first_two();
+    m.add("0003_half").sql("INSERT INTO mig_a(id) VALUES (99)");
+    fails(db, &m, "mismatch", "already saved have changed");
+    // Without the statement that failed, there is nothing left to run.
+    let mut shorter: Migrations = first_two();
+    shorter.add("0003_half").sql("INSERT INTO mig_a(id) VALUES (10)");
+    applies(db, &shorter, 1);
+    applies(db, &shorter, 0);
+    clean(db);
+}
+
+fn changed(db: &mut dyn Database) {
+    applies(db, &first_two(), 2);
+    let mut m: Migrations = new();
+    m.add("0001_a").sql("CREATE TABLE mig_a(id BIGINT PRIMARY KEY)").sql("INSERT INTO mig_a VALUES (1)");
+    m.add("0002_name").sql("ALTER TABLE mig_a ADD COLUMN name VARCHAR(21)");
+    fails(db, &m, "mismatch", "migration 0002_name: it changed after it was applied");
+    let mut longer: Migrations = first_two();
+    longer.sql("INSERT INTO mig_a(id) VALUES (5)");
+    fails(db, &longer, "mismatch", "migration 0002_name: it changed after it was applied");
+    let mut before: Migrations = new();
+    before.add("0000_new").sql("INSERT INTO mig_a(id) VALUES (5)");
+    before.add("0001_a").sql("CREATE TABLE mig_a(id BIGINT PRIMARY KEY)").sql("INSERT INTO mig_a VALUES (1)");
+    fails(db, &before, "mismatch", "Put the new ones at the end");
+    let mut renamed: Migrations = new();
+    renamed.add("0001_a").sql("CREATE TABLE mig_a(id BIGINT PRIMARY KEY)").sql("INSERT INTO mig_a VALUES (1)");
+    renamed.add("0002_other_name").sql("ALTER TABLE mig_a ADD COLUMN name VARCHAR(20)");
+    fails(db, &renamed, "mismatch", "migration 0002_name: it is in the database but not in the list");
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM mig_a"), 1);
+}
+#[test]
+fn a_list_that_does_not_match_the_database_is_refused() { on_each(changed); }
+
+#[test]
+fn line_endings_do_not_count_but_the_rest_does() {
+    let mut a: Migrations = new();
+    a.add("x").sql("one\r\ntwo");
+    let mut b: Migrations = new();
+    b.add("x").sql("one\ntwo");
+    let mut c: Migrations = new();
+    c.add("x").sql("one\n").sql("two");
+    assert(a.checksum(0, 1, 1) == b.checksum(0, 1, 1));
+    assert(b.checksum(0, 1, 1) != c.checksum(0, 1, 2));
+    assert(c.checksum(0, 1, 1) != c.checksum(0, 1, 2));
+}
+
+#[test]
+fn a_wrong_list_is_refused() {
+    let mut c: Sqlite = sqlite();
+    let db: &mut dyn Database = &mut c as &mut dyn Database;
+    let mut early: Migrations = new();
+    early.sql("SELECT 1");
+    fails(db, &early, "bad query", "before the first add");
+    let mut twice: Migrations = first_two();
+    twice.add("0001_a").sql("SELECT 1");
+    fails(db, &twice, "bad query", "0001_a is twice");
+    let mut empty: Migrations = first_two();
+    empty.add("0003");
+    fails(db, &empty, "bad query", "0003 has no statements");
+    let mut quote: Migrations = new();
+    quote.add("it's").sql("SELECT 1");
+    fails(db, &quote, "bad query", "needs a name");
+    applies(db, &new(), 0);
+}
+
+fn inside(db: &mut dyn Database) {
+    match db.transaction(Step.Begin) { Result.Ok(_) => {} Result.Err(_) => panic("begin") }
+    match run(db, &first_two()) { Result.Ok(_) => panic("accepted"), Result.Err(_) => {} }
+    match db.transaction(Step.Rollback) { Result.Ok(_) => {} Result.Err(_) => panic("rollback") }
+    applies(db, &first_two(), 2);
+}
+#[test]
+fn it_does_not_run_inside_a_transaction() { on_each(inside); }
+
+// A second connection has the lock.
+fn waits(db: &mut dyn Database, other: &mut dyn Database, lock: &str) {
+    clean(db);
+    match other.transaction(Step.Begin) { Result.Ok(_) => {} Result.Err(_) => panic("begin") }
+    assert_eq_i64(number_of(other, lock), 1);
+    let mut m: Migrations = first_two();
+    m.set_wait(1);
+    let from: i64 = now().micros;
+    fails(db, &m, "conflict", "another process is applying migrations");
+    assert(now().micros - from >= 1000000);
+    match other.transaction(Step.Rollback) { Result.Ok(_) => {} Result.Err(_) => panic("rollback") }
+}
+#[test]
+fn it_waits_for_another_process() {
+    let mut a: Mysql = mysql(60);
+    let mut b: Mysql = mysql(60);
+    waits(&mut a as &mut dyn Database, &mut b as &mut dyn Database, "SELECT GET_LOCK(CONCAT('stent:', SHA2(DATABASE(), 224)), 0)");
+    b.close();
+    applies(&mut a as &mut dyn Database, &first_two(), 2);
+    clean(&mut a as &mut dyn Database);
+    let mut c: Postgres = postgres(60);
+    let mut d: Postgres = postgres(60);
+    waits(&mut c as &mut dyn Database, &mut d as &mut dyn Database, "SELECT pg_try_advisory_xact_lock(7599947254361547)");
+    applies(&mut c as &mut dyn Database, &first_two(), 2);
+    clean(&mut c as &mut dyn Database);
+}
+
+fn slow(statement: &str) -> Migrations {
+    let mut m: Migrations = first_two();
+    m.add("0003_slow").sql("INSERT INTO mig_a(id) VALUES (2)").sql(statement);
+    m
+}
+#[test]
+fn a_statement_that_mysql_ends_after_the_client_left_is_not_repeated() {
+    let mut a: Mysql = mysql(1);
+    clean(&mut a as &mut dyn Database);
+    let m: Migrations = slow("INSERT INTO mig_a(id) SELECT 3 + SLEEP(9)");
+    // The client leaves after 6 seconds.
+    fails(&mut a as &mut dyn Database, &m, "connection", "not known whether MySQL saved this statement");
+    let mut c: Mysql = mysql(60);
+    let db: &mut dyn Database = &mut c as &mut dyn Database;
+    // The server still has the lock, so this waits until the statement ends.
+    fails(db, &m, "mismatch", "during statement 2 of 2");
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM mig_a WHERE id = 3"), 1);
+    fails(db, &m, "mismatch", "If it did not: UPDATE stent_migrations SET running = 0 WHERE name = '0003_slow'");
+    // What the message says to do when it was saved.
+    let message: String = message_of(db);
+    let fix: String = between(message.as_str(), "If it did: ", ". If it did not");
+    assert_eq_i64(contract.sql(db, fix.as_str()), 1);
+    applies(db, &m, 1);
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM mig_a"), 3);
+    clean(db);
+}
+fn between(s: &str, from: &str, to: &str) -> String {
+    let b: &[u8] = s.as_bytes();
+    let mut i: usize = 0;
+    let mut o: String = String.new();
+    while !starts(b, i, from) { i = i + 1; }
+    i = i + from.len();
+    while !starts(b, i, to) { o.push(b[i] as char); i = i + 1; }
+    o
+}
+fn starts(b: &[u8], at: usize, s: &str) -> bool {
+    let w: &[u8] = s.as_bytes();
+    let mut k: usize = 0;
+    while k < w.len() { if b[at + k] != w[k] { return false; } k = k + 1; }
+    true
+}
+
+#[test]
+fn postgres_saves_nothing_of_one_that_takes_too_long() {
+    let mut c: Postgres = postgres(1);
+    let db: &mut dyn Database = &mut c as &mut dyn Database;
+    clean(db);
+    fails(db, &slow("SELECT pg_sleep(5)"), "timeout", "set_timeouts gives a connection more time");
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM mig_a"), 1);
+    clean(db);
+}
+
+// Makes mig_a again to drop a column, as the README says, with rows that point to it.
+#[test]
+fn sqlite_can_make_a_table_again_without_losing_the_rows_that_point_to_it() {
+    let mut c: Sqlite = sqlite();
+    let db: &mut dyn Database = &mut c as &mut dyn Database;
+    contract.sql(db, "PRAGMA foreign_keys = ON");
+    let mut m: Migrations = first_two();
+    m.add("0003_b").sql("CREATE TABLE mig_b(a BIGINT NOT NULL REFERENCES mig_a(id) ON DELETE CASCADE)").sql("INSERT INTO mig_b VALUES (1)");
+    m.add("0004_again").sql("CREATE TABLE mig_new(id BIGINT PRIMARY KEY, name TEXT NOT NULL DEFAULT '')")
+        .sql("INSERT INTO mig_new(id) SELECT id FROM mig_a").sql("DROP TABLE mig_a").sql("ALTER TABLE mig_new RENAME TO mig_a");
+    applies(db, &m, 4);
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM mig_b"), 1);
+    assert_eq_i64(number_of(db, "PRAGMA foreign_keys"), 1);
+    // But not leave them pointing to nothing.
+    m.add("0005_empty").sql("DELETE FROM mig_a");
+    fails(db, &m, "constraint", "point to one that is not there");
+    assert_eq_i64(number_of(db, "SELECT COUNT(*) FROM mig_a"), 1);
+    assert_eq_i64(number_of(db, "PRAGMA foreign_keys"), 1);
+}
