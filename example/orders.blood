@@ -1,0 +1,111 @@
+// Users with their orders, and orders with their user. On SQLite, but only `main` depends on it.
+
+mod stent;
+mod stent_sqlite;
+use stent.{Database, DbError, Model, Fields, Query, Value, col, many, one, all};
+use stent_sqlite.{Sqlite};
+
+struct Buyer { id: i64, name: String }
+impl Model for Buyer {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> Buyer { Buyer { id: col(f, "id", &self.id), name: col(f, "name", &self.name) } }
+}
+
+struct Order { id: i64, total: i64, buyer: Option<Buyer> }
+impl Model for Order {
+    fn table(&self) -> &str { "orders" }
+    fn map(&self, f: &mut Fields) -> Order {
+        Order {
+            id: col(f, "id", &self.id),
+            total: col(f, "total", &self.total),
+            buyer: one(f, "id", "user_id", &self.buyer), // the users whose id is this user_id
+        }
+    }
+}
+
+struct OrderTotal { id: i64, total: i64 }
+impl Model for OrderTotal {
+    fn table(&self) -> &str { "orders" }
+    fn map(&self, f: &mut Fields) -> OrderTotal { OrderTotal { id: col(f, "id", &self.id), total: col(f, "total", &self.total) } }
+}
+
+struct UserOrders { name: String, orders: Vec<OrderTotal> }
+impl Model for UserOrders {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> UserOrders {
+        UserOrders {
+            name: col(f, "name", &self.name),
+            orders: many(f, "user_id", "id", &self.orders), // the orders whose user_id is this id
+        }
+    }
+}
+
+fn show_users(db: &mut dyn Database) -> Result<i64, DbError> {
+    let mut q: Query = all();
+    q.order_by("name");
+    let found: Result<Vec<UserOrders>, DbError> = stent.find(db, &q); // two queries, however many users
+    q.clear();
+    match found {
+        Result.Ok(rows) => {
+            let mut users: Vec<UserOrders> = rows;
+            for u in &users {
+                print_str(u.name.as_str());
+                print_str(":");
+                for o in &u.orders { print_str(" "); print_i64(o.total); }
+                println_str("");
+            }
+            stent.free_rows(&mut users); // with their orders
+            Result.Ok(1)
+        }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn show_orders(db: &mut dyn Database) -> Result<i64, DbError> {
+    let mut q: Query = all();
+    q.order_by("id");
+    let found: Result<Vec<Order>, DbError> = stent.find(db, &q);
+    q.clear();
+    match found {
+        Result.Ok(rows) => {
+            let mut orders: Vec<Order> = rows;
+            for o in &orders {
+                print_i64(o.id);
+                match &o.buyer {
+                    Option.Some(b) => { print_str(" of "); println_str(b.name.as_str()); }
+                    Option.None => println_str(" of nobody"),
+                }
+            }
+            stent.free_rows(&mut orders);
+            Result.Ok(1)
+        }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn check(db: &mut dyn Database, r: Result<i64, DbError>) {
+    match r { Result.Ok(_) => {} Result.Err(_) => { println_str(db.message().as_str()); panic("failed"); } }
+}
+
+fn run(db: &mut dyn Database, sql: &str) {
+    let none: Vec<Value> = Vec.new();
+    let r: Result<i64, DbError> = db.execute(sql, &none);
+    check(db, r);
+}
+
+fn main() -> i32 {
+    let mut sqlite: Sqlite = stent_sqlite.new();
+    let opened: Result<i64, DbError> = sqlite.open(":memory:");
+    let db: &mut dyn Database = &mut sqlite as &mut dyn Database;
+    check(db, opened);
+    run(db, "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+    run(db, "CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id), total INTEGER NOT NULL)");
+    run(db, "CREATE INDEX orders_by_user ON orders(user_id)");
+    run(db, "INSERT INTO users VALUES (1, 'Ana'), (2, 'Bob'), (3, 'Eva')");
+    run(db, "INSERT INTO orders VALUES (10, 1, 50), (11, 3, 20), (12, 1, 70), (13, NULL, 5)");
+    let users: Result<i64, DbError> = show_users(db);
+    check(db, users);
+    let orders: Result<i64, DbError> = show_orders(db);
+    check(db, orders);
+    0
+}

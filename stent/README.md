@@ -2,7 +2,7 @@
 
 Define your own models, and use them on SQLite, MySQL and PostgreSQL with the same code.
 
-It is early: there are no relations yet.
+It is early: its API can still change.
 
 ## Models
 
@@ -79,6 +79,47 @@ let extra: Json = Json { text: text("{\"color\": \"red\"}") };
   `CHECK (json_valid(data))`. `JSON` in MySQL and `JSONB` give it back with other spaces and order.
 - A `Json` cannot be in a condition: that is `BadQuery`, because the databases do not agree on when two
   documents are equal. For what is inside one, write the SQL with `db.query`.
+
+## Relations
+
+A field can be the rows of another table. `many` is a list of them, and `one` the only one there is, if
+any:
+
+```blood
+use stent.{Model, Fields, col, many, one};
+
+pub struct UserOrders { pub name: String, pub orders: Vec<Order> }
+
+impl Model for UserOrders {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> UserOrders {
+        UserOrders {
+            name: col(f, "name", &self.name),
+            orders: many(f, "user_id", "id", &self.orders), // the orders whose user_id is this id
+        }
+    }
+}
+```
+
+In `Order`, a field `buyer: Option<Buyer>` would be `one(f, "id", "user_id", &self.buyer)`: the column of
+the other table always goes first. [`example/orders.blood`](../example/orders.blood) has both.
+
+- **A `find` takes one query for each table, and not one for each user.** With many users, it asks for the
+  orders of 500 at a time. Put an index on `user_id`.
+- **They are read only if the model has them.** For users without orders, use a DTO without that field.
+- **They can go inside others**, up to 8 levels. For roles that many users share, put a `many` of the table
+  that joins them, with a `one` of the role inside. A model cannot contain itself, not even through others:
+  that is `BadQuery`. Use a DTO for the inner one.
+- **The conditions and the limit of the `find` are for the users**, and each one comes with all its orders,
+  sorted by the first column of their model. To filter the orders, `find` them on their own, with `is_in` and the ids of the users.
+- **`insert`, `insert_id`, `insert_many` and `update` do not save them.** If the model has some inside, it is `BadQuery`, and nothing is
+  saved.
+- Without orders, the list is empty. A NULL key, or one of a row that does not exist, is an empty list or
+  `None`. Two rows for a `one` are `Mismatch`.
+- The key can be an integer, a text, a `Uuid`, a binary or a date, and the two columns must have the same type. If the
+  database takes two keys as equal but they are not the same, such as `a` and `A` in MySQL, it is `Mismatch`.
+- They are separate queries, so something saved between them by others can show in one and not in the other.
+- `free_rows` frees them too.
 
 ## Operations
 
@@ -491,7 +532,7 @@ make it in `load` with `stent.text` or `stent.copy_bytes`, and implement `releas
 Blood has no packages: copy `stent.blood`, the driver you need and, if you use them,
 `stent_pool.blood` and `stent_migrate.blood` next to your program, and link
 the client library as [`prototype/Dockerfile`](../prototype/Dockerfile) does. Build with
-`blood build --no-parallel`: see below.
+`blood build --no-parallel`, and run `bash check_calls.sh main.blood` first: see below.
 
 ## Tests
 
@@ -541,5 +582,9 @@ Found with the compiler pinned in the Dockerfile:
   names, and a type parameter such as `T` can hide any function or constant, depending on the names
   that come before it in the file. Declaring the type parameters at the top of the file avoids it, as
   `enum TypeNames` does in `stent.blood`. Do the same if your own generic functions fail to build.
+- **Two calls to generic functions at the same place of two files**, counting bytes from the start of each
+  one. The compiler mixes them up: a `col` of one of your models can read a text as a number, without a
+  warning. `bash check_calls.sh main.blood` finds them in all the files of a program, and a line of comment
+  before one of the two fixes it. Run it before each build, as `test.sh` does.
 - **Type errors in an imported module's functions** are only warnings. `test.sh` turns them into
   failures; do the same in your build.

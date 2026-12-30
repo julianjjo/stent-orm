@@ -305,3 +305,109 @@ fn a_uuid_or_json_is_not_read_from_another_type() {
     j.load(&Value.Int(1), &mut ok);
     assert(!ok);
 }
+
+// ---- Relations ----
+
+struct Leaf { id: i64 }
+impl Model for Leaf {
+    fn table(&self) -> &str { "leaves" }
+    fn map(&self, f: &mut Fields) -> Leaf { Leaf { id: col(f, "id", &self.id) } }
+}
+struct Tree { id: i64, leaves: Vec<Leaf> }
+impl Model for Tree {
+    fn table(&self) -> &str { "trees" }
+    fn map(&self, f: &mut Fields) -> Tree { Tree { id: col(f, "id", &self.id), leaves: many(f, "tree", "id", &self.leaves) } }
+}
+
+// Has some trees, and answers any other query with a leaf for each parameter. `fails` is the number
+// of the query that fails.
+struct Forest { trees: i64, queries: i64, most: usize, fails: i64, last: String, error: String }
+impl Database for Forest {
+    fn dialect(&self) -> Dialect { Dialect.Postgres }
+    fn message(&mut self) -> &mut String { &mut self.error }
+    fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> { Result.Ok(0) }
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> { Result.Ok(0) }
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+        self.queries = self.queries + 1;
+        if self.queries == self.fails { return Result.Err(DbError.Conflict); }
+        let mut rows: Vec<Vec<Value>> = Vec.new();
+        if self.queries == 1 {
+            let mut i: i64 = 0;
+            while i < self.trees {
+                let mut row: Vec<Value> = Vec.new();
+                // Each tree twice, so that a key repeats in other batches.
+                row.push(Value.Int(i % (self.trees / 2)));
+                row.push(Value.Int(i % (self.trees / 2)));
+                rows.push(row);
+                i = i + 1;
+            }
+            return Result.Ok(rows);
+        }
+        self.last = text(sql);
+        if params.len() > self.most { self.most = params.len(); }
+        let mut i: usize = 0;
+        while i < params.len() {
+            let mut row: Vec<Value> = Vec.new();
+            row.push(copy_value(&params[i]));
+            row.push(copy_value(&params[i]));
+            rows.push(row);
+            i = i + 1;
+        }
+        Result.Ok(rows)
+    }
+}
+fn forest(trees: i64, fails: i64) -> Forest { Forest { trees: trees, queries: 0, most: 0, fails: fails, last: String.new(), error: String.new() } }
+
+#[test]
+fn children_take_one_query_for_every_500_different_parents() {
+    let mut db: Forest = forest(2002, 0);
+    let r: Result<Vec<Tree>, DbError> = find(&mut db as &mut dyn Database, &all());
+    match r {
+        Result.Err(_) => panic("error"),
+        Result.Ok(trees) => {
+            assert_eq_usize(trees.len(), 2002);
+            for t in &trees { assert_eq_usize(t.leaves.len(), 1); assert_eq_i64(t.leaves[0].id, t.id); }
+        }
+    }
+    // One for the trees, and 1001 keys in batches of 500.
+    assert_eq_i64(db.queries, 4);
+    assert_eq_usize(db.most, 500);
+    assert_eq_str(db.last.as_str(), "SELECT \"tree\", \"id\" FROM \"leaves\" WHERE \"tree\" IN ($1) ORDER BY \"id\"");
+}
+
+#[test]
+fn an_error_in_a_later_batch_is_not_a_short_result() {
+    let mut db: Forest = forest(2002, 3);
+    let r: Result<Vec<Tree>, DbError> = find(&mut db as &mut dyn Database, &all());
+    match r { Result.Ok(_) => panic("accepted"), Result.Err(e) => match e { DbError.Conflict => {} _ => panic("wrong error") } }
+    assert_eq_i64(db.queries, 3);
+}
+
+#[test]
+fn without_parents_there_is_no_query_for_children() {
+    let mut db: Forest = forest(0, 0);
+    let r: Result<Vec<Tree>, DbError> = find(&mut db as &mut dyn Database, &all());
+    match r { Result.Ok(trees) => assert_eq_usize(trees.len(), 0), Result.Err(_) => panic("error") }
+    assert_eq_i64(db.queries, 1);
+}
+
+#[test]
+fn keys_are_the_same_only_with_the_same_type_and_value() {
+    let bytes: Vec<u8> = read_bytes(str_ptr("ab"), 2);
+    // Not an array: Blood reads the wrong place in an array of enums.
+    let mut keys: Vec<Value> = Vec.new();
+    keys.push(Value.Int(1)); keys.push(Value.Int(-1));
+    keys.push(Value.Text(text("ab"))); keys.push(Value.Text(text("aB"))); keys.push(Value.Text(String.new()));
+    keys.push(Value.Bytes(bytes)); keys.push(Value.Bytes(Vec.new()));
+    keys.push(Value.Date(1)); keys.push(Value.Timestamp(1));
+    keys.push(Value.Uuid(1, 2)); keys.push(Value.Uuid(2, 1)); keys.push(Value.Uuid(1, 1));
+    keys.push(Value.Decimal(1, 0)); keys.push(Value.Decimal(1, 1));
+    let mut i: usize = 0;
+    while i < keys.len() {
+        let mut j: usize = 0;
+        while j < keys.len() { assert_eq_bool(same_key(&keys[i], &keys[j]), i == j); j = j + 1; }
+        assert_eq_u64(hash(&keys[i]), hash(&copy_value(&keys[i])));
+        i = i + 1;
+    }
+    assert(!same_key(&Value.Bool(true), &Value.Bool(true)));
+}

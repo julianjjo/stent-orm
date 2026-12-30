@@ -1,6 +1,7 @@
 // Tests of stent_postgres.blood, against the server of compose.yml. Run by prototype/unit.sh,
 // which appends them to it.
 mod contract;
+mod contract_relations;
 
 fn connected() -> Postgres {
     let mut db: Postgres = new();
@@ -9,6 +10,13 @@ fn connected() -> Postgres {
         Result.Err(_) => { println_str(db.error.as_str()); panic("could not connect") }
     }
     db
+}
+
+#[test]
+fn relations_hold() {
+    let mut db: Postgres = connected();
+    contract_relations.run(&mut db as &mut dyn Database);
+    db.close();
 }
 
 #[test]

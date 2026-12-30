@@ -18,6 +18,7 @@ clang-18 -fsyntax-only -I/usr/include/mysql mysql_layout.c
 # --no-parallel: over some 200 functions the compiler generates code in parallel, and can then lose
 # the methods of a `dyn Database`.
 build() {
+    bash check_calls.sh "$1.blood"
     /opt/blood/blood build --no-cache --no-parallel "$1.blood" >"$1.log" 2>&1 || { cat "$1.log"; exit 1; }
     # Blood reports type errors in imported modules as warnings and compiles them anyway.
     if grep -A5 '^warning\[' "$1.log"; then echo "FAILED: type errors in a module"; exit 1; fi
@@ -27,6 +28,7 @@ build otp_race
 build pooled
 build migrate
 build retry_race
+build orders
 
 cat >want.txt <<'OUT'
 0 row(s)
@@ -41,6 +43,18 @@ sold
 none left
 LAMP 12.5, in stock: 0
 OUT
+cat >want_orders.txt <<'OUT'
+Ana: 50 70
+Bob:
+Eva: 20
+10 of Ana
+11 of Eva
+12 of Ana
+13 of nobody
+OUT
+./build/debug/orders >got.txt
+diff want_orders.txt got.txt
+echo "ok     relations example"
 for db in sqlite mysql postgres; do
     ./build/debug/main $db >got.txt
     diff want.txt got.txt
