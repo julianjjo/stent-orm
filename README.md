@@ -21,13 +21,15 @@ systems language with algebraic effects and generational memory safety.
 | 64-bit integers, floats, UTF-8 text and optional (`NULL`) columns | Works, in the prototype |
 | Defining your own models and DTOs | Works, in the ORM |
 | One API and the same errors for the three databases | Works, in the ORM |
+| `OR` and `IN` filters, counting, generated ids and inserting many rows at once | Works, in the ORM |
 | Required TLS, with the server's identity checked | Works, in the ORM |
 | Transactions, and rows affected by each change | Works, in the ORM |
 | Connection pool for each process, on MySQL and PostgreSQL | Works, in the ORM |
 | Time limits to connect and for each statement, on MySQL and PostgreSQL | Works, in the ORM |
 | Memory that does not grow with each query, for processes that run for months | Works, in the ORM |
 | Dates, exact decimals, booleans, binary, UUID and JSON columns | Works, in the ORM |
-| Migrations and relations | Planned |
+| Migrations: changes to the tables, applied once and in order | Works, in the ORM |
+| Relations | Planned |
 | A package you can import | Not possible yet: Blood has no packages, so you copy the files |
 
 ## The ORM

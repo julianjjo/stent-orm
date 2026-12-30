@@ -2,7 +2,7 @@
 // cannot drift apart. A new driver should pass it too.
 
 mod stent;
-use stent.{Step, Date, Timestamp, Decimal, date, parse_timestamp, parse_decimal, Database, DbError, Value, Uuid, Json, Column, Model, Fields, Query, text, col, opt, all, eq, ne, lt, le, gt, ge, is_null, not_null};
+use stent.{Step, Date, Timestamp, Decimal, date, parse_timestamp, parse_decimal, Database, DbError, Value, Uuid, Json, Column, Model, Fields, Query, text, col, opt, all, eq, ne, lt, le, gt, ge, is_null, not_null, is_in, or, and};
 
 struct Item { id: i64, name: String, score: f64, note: Option<String>, order: Option<i32> }
 impl Model for Item {
@@ -181,6 +181,9 @@ pub fn run(db: &mut dyn Database) {
     println_str("values"); values(db);
     println_str("queries"); queries(db);
     println_str("counts"); counts(db);
+    println_str("filters"); filters(db);
+    println_str("generated ids"); generated_ids(db);
+    println_str("many rows"); many_rows(db);
     println_str("errors"); errors(db);
     println_str("negative limits"); negative_limits(db);
     println_str("names"); names(db);
@@ -277,6 +280,170 @@ fn counts(db: &mut dyn Database) {
     expect_ids(db, &all(), "3 ");
     let r5: Result<i64, DbError> = stent.delete(db, "items", &all());
     assert_eq_i64(count(db, r5), 1);
+}
+
+fn list(a: i64, b: i64) -> Vec<i64> {
+    let mut v: Vec<i64> = Vec.new();
+    v.push(a);
+    v.push(b);
+    v
+}
+
+fn expect_count(db: &mut dyn Database, q: &Query, want: i64) {
+    let r: Result<i64, DbError> = stent.count(db, "items", q);
+    assert_eq_i64(count(db, r), want);
+}
+
+fn filters(db: &mut dyn Database) {
+    table(db);
+    expect_count(db, &all(), 0);
+    add(db, &item(1, "a", 1.0));
+    add(db, &item(2, "b", 1.0));
+    add(db, &item(3, "a", 2.0));
+    add(db, &item(4, "c", 2.0));
+    expect_count(db, &all(), 4);
+    let none: Vec<i64> = Vec.new();
+
+    let mut a: Query = all(); a.filter(is_in("id", &list(4, 1))).order_by("id"); expect_ids(db, &a, "1 4 ");
+    let mut b: Query = all(); b.filter(is_in("id", &none)); expect_ids(db, &b, ""); expect_count(db, &b, 0);
+    let mut c: Query = all(); c.filter(or(is_in("id", &none), eq("id", &2))); expect_ids(db, &c, "2 ");
+    let mut names: Vec<String> = Vec.new();
+    names.push(text("b")); names.push(text("c'); --")); names.push(text("c"));
+    let mut d: Query = all(); d.filter(is_in("name", &names)); expect_count(db, &d, 2); d.order_by("id"); expect_ids(db, &d, "2 4 ");
+
+    // Without parentheses these would take 1 and 3 too, whichever filter goes first.
+    let mut e: Query = all(); e.filter(eq("score", &2.0)).filter(or(eq("name", &text("c")), eq("name", &text("b")))); expect_ids(db, &e, "4 ");
+    let mut f: Query = all(); f.filter(or(eq("name", &text("a")), eq("name", &text("b")))).filter(eq("score", &1.0)); expect_count(db, &f, 2);
+    // (a and 2.0) or 2 or null
+    let mut g: Query = all();
+    g.filter(or(and(eq("name", &text("a")), eq("score", &2.0)), or(eq("id", &2), not_null("note")))).order_by("id");
+    expect_ids(db, &g, "2 3 ");
+    let mut h: Query = all(); h.filter(and(or(eq("id", &1), eq("id", &3)), gt("score", &1.0))); expect_ids(db, &h, "3 ");
+
+    let mut bad: Query = all(); bad.filter(or(eq("id", &1), eq("1=1 OR id", &1)));
+    let r1: Result<i64, DbError> = stent.delete(db, "items", &bad);
+    expect_error(db, r1, "bad query");
+    let mut nameless: Query = all(); nameless.filter(is_null(""));
+    let r2: Result<i64, DbError> = stent.count(db, "items", &nameless);
+    expect_error(db, r2, "bad query");
+    let mut page: Query = all(); page.limit(1);
+    let r3: Result<i64, DbError> = stent.count(db, "items", &page);
+    expect_error(db, r3, "bad query");
+    // The same error on the three, and not the one of each.
+    let mut many: Vec<i64> = Vec.new();
+    let mut i: i64 = 0;
+    while i < 65536 { many.push(i); i = i + 1; }
+    let mut long: Query = all(); long.filter(is_in("id", &many));
+    let r4: Result<i64, DbError> = stent.count(db, "items", &long);
+    expect_error(db, r4, "bad query");
+    assert_eq_str(db.message().as_str(), "too many values for one statement");
+
+    let r5: Result<i64, DbError> = stent.delete(db, "items", &b);
+    assert_eq_i64(count(db, r5), 0);
+    let r6: Result<i64, DbError> = stent.update(db, &Name { name: text("z") }, &e);
+    assert_eq_i64(count(db, r6), 1);
+    let r7: Result<i64, DbError> = stent.delete(db, "items", &f);
+    assert_eq_i64(count(db, r7), 2);
+    expect_ids(db, &g, "3 ");
+    expect_count(db, &all(), 2);
+}
+
+// A model without the column that the database generates.
+struct NewNote { words: String }
+impl Model for NewNote {
+    fn table(&self) -> &str { "notes" }
+    fn map(&self, f: &mut Fields) -> NewNote { NewNote { words: col(f, "words", &self.words) } }
+}
+struct Note { id: i64, words: String }
+impl Model for Note {
+    fn table(&self) -> &str { "notes" }
+    fn map(&self, f: &mut Fields) -> Note { Note { id: col(f, "id", &self.id), words: col(f, "words", &self.words) } }
+}
+
+fn generated_ids(db: &mut dyn Database) {
+    table(db);
+    sql(db, "DROP TABLE IF EXISTS notes");
+    sql(db, match db.dialect() {
+        stent.Dialect.Sqlite => "CREATE TEMPORARY TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, words VARCHAR(100) NOT NULL UNIQUE)",
+        stent.Dialect.Mysql => "CREATE TEMPORARY TABLE notes(id BIGINT PRIMARY KEY AUTO_INCREMENT, words VARCHAR(100) NOT NULL UNIQUE)",
+        stent.Dialect.Postgres => "CREATE TEMPORARY TABLE notes(id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, words VARCHAR(100) NOT NULL UNIQUE)",
+    });
+    // An id that is given, and is not the next one.
+    let far: Note = Note { id: 5000000000, words: text("far") };
+    let r1: Result<i64, DbError> = stent.insert_id(db, &far, "id");
+    assert_eq_i64(count(db, r1), 5000000000);
+    let r2: Result<i64, DbError> = stent.insert_id(db, &NewNote { words: text("one") }, "id");
+    let one: i64 = count(db, r2);
+    let r3: Result<i64, DbError> = stent.insert_id(db, &NewNote { words: text("two") }, "id");
+    let two: i64 = count(db, r3);
+    assert(two > one);
+    let mut q: Query = all();
+    q.filter(eq("id", &two));
+    let r4: Result<Vec<Note>, DbError> = stent.find(db, &q);
+    match r4 { Result.Ok(v) => { assert_eq_usize(v.len(), 1); assert_eq_str(v[0].words.as_str(), "two"); } Result.Err(_) => panic("find by id") }
+    let r5: Result<i64, DbError> = stent.insert_id(db, &NewNote { words: text("two") }, "id");
+    expect_error(db, r5, "duplicate");
+    let r6: Result<i64, DbError> = stent.insert_id(db, &NewNote { words: text("three") }, "id, words");
+    expect_error(db, r6, "bad query");
+    let r7: Result<i64, DbError> = stent.count(db, "notes", &all());
+    assert_eq_i64(count(db, r7), 3);
+    // A table that generates nothing must not answer with the id of the last one.
+    let r8: Result<i64, DbError> = stent.insert_id(db, &item(1, "a", 1.0), "note");
+    expect_error(db, r8, "mismatch");
+}
+
+fn numbered(from: i64, n: i64) -> Vec<Item> {
+    let mut v: Vec<Item> = Vec.new();
+    let mut i: i64 = 0;
+    while i < n { v.push(item(from + i, "many", 1.0)); i = i + 1; }
+    v
+}
+
+fn insert_both(db: &mut dyn Database, rows: &Vec<Item>) -> Result<i64, DbError> {
+    match stent.insert(db, &item(-1, "before", 1.0)) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    stent.insert_many(db, rows)
+}
+
+fn many_rows(db: &mut dyn Database) {
+    table(db);
+    let nothing: Result<i64, DbError> = stent.insert_many(db, &numbered(0, 0));
+    assert_eq_i64(count(db, nothing), 0);
+    let mut few: Vec<Item> = numbered(1, 2);
+    few.push(Item { id: 3, name: text("ñ'"), score: 0.5, note: Option.Some(text("n")), order: Option.Some(9) });
+    let r1: Result<i64, DbError> = stent.insert_many(db, &few);
+    assert_eq_i64(count(db, r1), 3);
+    let mut q: Query = all();
+    q.filter(eq("name", &text("ñ'"))).filter(eq("score", &0.5)).filter(eq("note", &text("n"))).filter(eq("order", &9));
+    expect_ids(db, &q, "3 ");
+    expect_count(db, &all(), 3);
+    // All or nothing: 4 is new, but 3 is not.
+    let mut clash: Vec<Item> = numbered(4, 1);
+    clash.push(item(3, "clash", 1.0));
+    let r2: Result<i64, DbError> = stent.insert_many(db, &clash);
+    expect_error(db, r2, "duplicate");
+    expect_count(db, &all(), 3);
+    // More values than fit in a statement of any of them, and the last row is the one that fails.
+    let mut lots: Vec<Item> = numbered(100, 14000);
+    lots.push(item(3, "clash", 1.0));
+    let r3: Result<i64, DbError> = stent.insert_many(db, &lots);
+    expect_error(db, r3, "duplicate");
+    expect_count(db, &all(), 3);
+    let r4: Result<i64, DbError> = stent.transaction(db, &lots, insert_both);
+    expect_error(db, r4, "duplicate");
+    expect_count(db, &all(), 3);
+    let fine: Vec<Item> = numbered(100, 14000);
+    let r5: Result<i64, DbError> = stent.transaction(db, &fine, insert_both);
+    assert_eq_i64(count(db, r5), 14000);
+    expect_count(db, &all(), 14004);
+    let more: Vec<Item> = numbered(20000, 14000);
+    let r6: Result<i64, DbError> = stent.insert_many(db, &more);
+    assert_eq_i64(count(db, r6), 14000);
+    expect_count(db, &all(), 28004);
+    // Its transaction is over.
+    let r7: Result<i64, DbError> = db.transaction(Step.Begin);
+    count(db, r7);
+    let r8: Result<i64, DbError> = db.transaction(Step.Rollback);
+    count(db, r8);
 }
 
 fn errors(db: &mut dyn Database) {
@@ -699,6 +866,18 @@ fn one_request(db: &mut dyn Database, i: i64) {
     assert_eq_usize(found.len(), 1);
     assert_eq_str(found[0].name.as_str(), "Ñandú");
     match &found[0].note { Option.Some(n) => assert_eq_str(n.as_str(), "a note"), Option.None => panic("no note") }
+    let mut some: Query = all();
+    some.filter(or(is_in("id", &list(7, i)), and(is_null("name"), eq("name", &text("x")))));
+    let counted: Result<i64, DbError> = stent.count(db, "items", &some);
+    some.clear();
+    assert_eq_i64(count(db, counted), 1);
+    let id: Result<i64, DbError> = stent.insert_id(db, &NewNote { words: text("a new note") }, "id");
+    some.filter(eq("id", &count(db, id)));
+    let gone: Result<i64, DbError> = stent.delete(db, "notes", &some);
+    some.clear();
+    assert_eq_i64(count(db, gone), 1);
+    let clash: Result<i64, DbError> = stent.insert_many(db, &found);
+    expect_error(db, clash, "duplicate");
     // The error must outlive the rows, and the rows the error.
     let twice: Result<i64, DbError> = stent.insert(db, &found[0]);
     expect_error(db, twice, "duplicate");
