@@ -157,15 +157,19 @@ fn read_as(column: i32, charset: i32) -> i32 {
     0
 }
 
+// The connection is of no use any more. 4031 is how the server says that it closed one for being idle.
+fn is_lost(code: i32) -> bool { code == 2006 || code == 2013 || code == 2055 || code == 4031 }
+
 fn common_error(code: i32) -> DbError {
     if code == 1062 || code == 1586 { return DbError.Duplicate; }
     // Not null, foreign keys, CHECK.
     if code == 1048 || code == 1216 || code == 1217 || code == 1451 || code == 1452 || code == 3819 { return DbError.Constraint; }
     if code == 1205 || code == 1213 { return DbError.Conflict; } // lock wait timeout, deadlock
     // Client errors about the connection, access denied, too many connections, shutdown.
-    if (code >= 2002 && code <= 2006) || code == 2013 || code == 2055 { return DbError.Connection; }
+    if code >= 2002 && code <= 2005 { return DbError.Connection; }
     if code == 3024 { return DbError.Timeout; }
     if code == 2026 || code == 2061 { return DbError.Connection; } // no TLS, or a login that needs it
+    if is_lost(code) { return DbError.Connection; }
     if code == 1040 || code == 1044 || code == 1045 || code == 1049 || code == 1053 { return DbError.Connection; }
     DbError.Other
 }
@@ -201,7 +205,9 @@ impl Mysql {
         // TIMESTAMP columns and NOW() are in the time zone of the session.
         let mut sql: String = String.new();
         // MariaDB does not have the second one, and skips it.
-        sql.push_str("SET time_zone = '+00:00' /*!50708 , max_execution_time = ");
+        // Without the strict mode, MySQL cuts a text that is too long and says that all went well. The
+        // rest of the server's mode stays.
+        sql.push_str("SET time_zone = '+00:00', sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES') /*!50708 , max_execution_time = ");
         pad(&mut sql, self.limits.query * 1000, 0);
         sql.push_str(" */");
         // A lock that takes longer than the limit is a conflict, and not a lost connection. 50 is the
@@ -307,7 +313,7 @@ impl Mysql {
     fn note(&mut self, code: i32) -> DbError {
         // The client would connect again by itself for a ping, or read a late answer as another's.
         // open stays, for the application to end its transaction.
-        if code == 2006 || code == 2013 || code == 2055 {
+        if is_lost(code) {
             My.mysql_close(self.db);
             self.db = as_ptr(0);
         }

@@ -408,8 +408,9 @@ impl Postgres {
         set_text(&mut self.error, c_str(Pq.PQresultErrorField(res, DIAG_MESSAGE)));
         if self.error.len() == 0 { set_text(&mut self.error, c_str(Pq.PQerrorMessage(self.db))); }
         Pq.PQclear(res);
-        if Pq.PQstatus(self.db) == CONNECTION_BAD { self.drop(); }
-        let e: DbError = common_error(view(&state));
+        let mut e: DbError = common_error(view(&state));
+        // Whatever the reason was, such as being idle in a transaction for too long.
+        if Pq.PQstatus(self.db) == CONNECTION_BAD { self.drop(); e = DbError.Connection; }
         free_text(&mut state);
         Result.Err(e)
     }

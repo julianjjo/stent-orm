@@ -233,3 +233,16 @@ fn a_long_value_goes_and_comes_back_whole() {
     }
     db.close();
 }
+
+#[test]
+fn a_connection_lost_in_a_transaction_is_a_connection_error() {
+    let mut db: Postgres = connected();
+    contract.sql(&mut db as &mut dyn Database, "SET idle_in_transaction_session_timeout = 200");
+    contract.expect_failed(db.transaction(Step.Begin), "ok");
+    contract.sleep_ms(1000);
+    contract.expect_failed(db.execute("SELECT 1", &no_params()), "connection");
+    contract.expect_failed(db.transaction(Step.Commit), "connection");
+    contract.expect_failed(db.transaction(Step.Begin), "connection");
+    contract.expect_failed(db.transaction(Step.Rollback), "connection");
+    db.close();
+}
