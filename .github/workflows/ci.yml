@@ -19,3 +19,5 @@ jobs:
           docker run --rm stent-proto
       - name: Prototype against MySQL
         run: docker compose -f prototype/compose.yml run --rm check
+      - name: Prototype against PostgreSQL
+        run: docker compose -f prototype/compose.yml run --rm check-postgres

@@ -1,4 +1,4 @@
-# Throwaway MySQL plus the check. Nothing is published to the host or kept on disk.
+# Throwaway servers plus the check of each. Nothing is published to the host or kept on disk.
 services:
   mysql:
     image: mysql:8.4
@@ -22,3 +22,26 @@ services:
       MYSQL_HOST: mysql
     depends_on:
       mysql: { condition: service_healthy }
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: stent
+      POSTGRES_USER: stent
+      POSTGRES_PASSWORD: stent
+    tmpfs: /var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: the image's setup server only listens on the socket.
+      test: pg_isready -h 127.0.0.1 -U stent -d stent
+      interval: 2s
+      retries: 60
+  check-postgres:
+    build: .
+    image: stent-proto
+    command: bash check_postgres.sh
+    environment:
+      PGHOST: postgres
+      PGDATABASE: stent
+      PGUSER: stent
+      PGPASSWORD: stent
+    depends_on:
+      postgres: { condition: service_healthy }

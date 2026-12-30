@@ -1,0 +1,294 @@
+// Blood talking to PostgreSQL: connect, create table, insert, query. Same demo as mysql.blood.
+// Every PQ* call is a direct FFI call to libpq; there is no C shim.
+// Values never go into the SQL text: they travel beside it, in PostgreSQL's binary format,
+// so numbers are never printed and parsed back. Binary numbers are big-endian.
+
+mod common;
+use common.{User, str_ptr, copy_str, text, print_users};
+
+bridge "C" Pq {
+    fn PQconnectdb(conninfo: *const u8) -> *mut u8;
+    fn PQstatus(db: *mut u8) -> i32;
+    fn PQerrorMessage(db: *mut u8) -> *const u8;
+    fn PQfinish(db: *mut u8);
+    fn PQexecParams(db: *mut u8, sql: *const u8, n: i32, types: *mut u8, values: *mut u8,
+        lengths: *mut u8, formats: *mut u8, result_format: i32) -> *mut u8;
+    fn PQresultStatus(res: *mut u8) -> i32;
+    fn PQresultErrorField(res: *mut u8, field: i32) -> *const u8;
+    fn PQntuples(res: *mut u8) -> i32;
+    fn PQnfields(res: *mut u8) -> i32;
+    fn PQftype(res: *mut u8, col: i32) -> u32;
+    fn PQgetisnull(res: *mut u8, row: i32, col: i32) -> i32;
+    fn PQgetlength(res: *mut u8, row: i32, col: i32) -> i32;
+    fn PQgetvalue(res: *mut u8, row: i32, col: i32) -> *const u8;
+    fn PQclear(res: *mut u8);
+    fn calloc(n: usize, size: usize) -> *mut u8;
+    fn free(p: *mut u8);
+    fn strlen(s: *const u8) -> usize;
+}
+
+const PGRES_COMMAND_OK: i32 = 1;
+const PGRES_TUPLES_OK: i32 = 2;
+const PGRES_FATAL_ERROR: i32 = 7;
+const DIAG_SQLSTATE: i32 = 67; // 'C'
+const DIAG_MESSAGE: i32 = 77; // 'M'
+const BINARY: i32 = 1;
+
+// Type OIDs, fixed by PostgreSQL. 0 lets the server infer the type.
+const OID_INFER: i32 = 0;
+const OID_INT8: i32 = 20;
+const OID_TEXT: i32 = 25;
+const OID_FLOAT8: i32 = 701;
+
+// Errors return libpq's status code. What tells them apart is the SQLSTATE, which has
+// letters in it ("42P01"), so it is kept here next to the message. It is empty when the
+// error comes from the client, such as a lost connection.
+struct Conn {
+    db: *mut u8,
+    state: String,
+    error: String,
+}
+
+// One block of n parameters: value pointers (8 bytes each), cells holding the numbers (8),
+// then types, lengths and formats (4 each).
+struct Params {
+    addr: u64,
+    n: u64,
+}
+
+fn as_ptr(addr: u64) -> *mut u8 {
+    let a: usize = addr as usize;
+    @unsafe { a as *mut u8 }
+}
+
+// Blood only casts pointers to and from usize.
+fn addr_of(p: *const u8) -> u64 {
+    let a: usize = @unsafe { p as usize };
+    a as u64
+}
+
+fn c_str(p: *const u8) -> String {
+    if addr_of(p) == 0 { return String.new(); }
+    copy_str(p, Pq.strlen(p))
+}
+
+// Copies 8 bytes in reverse: x86-64 is little-endian and the protocol is big-endian.
+fn copy_reversed(src: u64, dst: u64) {
+    let mut i: u64 = 0;
+    while i < 8 {
+        ptr_write_u8(dst + i, ptr_read_u8(src + 7 - i));
+        i = i + 1;
+    }
+}
+
+fn params_new(n: u64) -> Params {
+    // At least one byte, so that a null pointer only ever means out of memory.
+    let p: *mut u8 = Pq.calloc((n * 28 + 1) as usize, 1);
+    Params { addr: addr_of(@unsafe { p as *const u8 }), n: n }
+}
+
+fn cell_at(p: &Params, i: u64) -> u64 { p.addr + p.n * 8 + i * 8 }
+
+fn set_param(p: &Params, i: u64, oid: i32, value: u64, len: i32) {
+    ptr_write_u64(p.addr + i * 8, value);
+    ptr_write_i32(p.addr + p.n * 16 + i * 4, oid);
+    ptr_write_i32(p.addr + p.n * 20 + i * 4, len);
+    ptr_write_i32(p.addr + p.n * 24 + i * 4, BINARY);
+}
+
+fn bind_i64(p: &Params, i: u64, v: i64) {
+    let mut tmp: i64 = v;
+    let src: *mut i64 = @unsafe { &mut tmp as *mut i64 };
+    let a: usize = @unsafe { src as usize };
+    copy_reversed(a as u64, cell_at(p, i));
+    set_param(p, i, OID_INT8, cell_at(p, i), 8);
+}
+
+fn bind_f64(p: &Params, i: u64, v: f64) {
+    let mut tmp: f64 = v;
+    let src: *mut f64 = @unsafe { &mut tmp as *mut f64 };
+    let a: usize = @unsafe { src as usize };
+    copy_reversed(a as u64, cell_at(p, i));
+    set_param(p, i, OID_FLOAT8, cell_at(p, i), 8);
+}
+
+// Not copied: v must outlive the execute.
+fn bind_text(p: &Params, i: u64, v: &str) {
+    let mut a: u64 = addr_of(str_ptr(v));
+    // A null pointer means NULL, and an empty String may have one.
+    if v.len() == 0 { a = cell_at(p, i); }
+    set_param(p, i, OID_TEXT, a, v.len() as i32);
+}
+
+fn bind_null(p: &Params, i: u64) {
+    set_param(p, i, OID_INFER, 0, 0);
+}
+
+fn column_is_null(res: *mut u8, row: i32, col: i32) -> bool { Pq.PQgetisnull(res, row, col) != 0 }
+
+fn column_i64(res: *mut u8, row: i32, col: i32) -> i64 {
+    let mut v: i64 = 0;
+    let dst: *mut i64 = @unsafe { &mut v as *mut i64 };
+    let a: usize = @unsafe { dst as usize };
+    copy_reversed(addr_of(Pq.PQgetvalue(res, row, col)), a as u64);
+    ptr_read_i64(a as u64)
+}
+
+fn column_f64(res: *mut u8, row: i32, col: i32) -> f64 {
+    let mut v: f64 = 0.0;
+    let dst: *mut f64 = @unsafe { &mut v as *mut f64 };
+    let a: usize = @unsafe { dst as usize };
+    copy_reversed(addr_of(Pq.PQgetvalue(res, row, col)), a as u64);
+    ptr_read_f64(a as u64)
+}
+
+fn column_str(res: *mut u8, row: i32, col: i32) -> String {
+    copy_str(Pq.PQgetvalue(res, row, col), Pq.PQgetlength(res, row, col) as usize)
+}
+
+fn fail(c: &mut Conn, state: &str, msg: &str) -> i32 {
+    c.state = text(state);
+    c.error = text(msg);
+    PGRES_FATAL_ERROR
+}
+
+// Sends sql, one statement, and waits for the result. On Ok the caller clears it. Frees params.
+fn run(c: &mut Conn, sql: &str, p: &Params) -> Result<*mut u8, i32> {
+    if p.addr == 0 { return Result.Err(fail(c, "", "out of memory")); }
+    let mut sql_nul: String = text(sql);
+    sql_nul.push('\0');
+    let res: *mut u8 = Pq.PQexecParams(c.db, str_ptr(sql_nul.as_str()), p.n as i32,
+        as_ptr(p.addr + p.n * 16), as_ptr(p.addr), as_ptr(p.addr + p.n * 20),
+        as_ptr(p.addr + p.n * 24), BINARY);
+    Pq.free(as_ptr(p.addr));
+    let status: i32 = Pq.PQresultStatus(res);
+    if status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK { return Result.Ok(res); }
+    c.state = c_str(Pq.PQresultErrorField(res, DIAG_SQLSTATE));
+    c.error = c_str(Pq.PQresultErrorField(res, DIAG_MESSAGE));
+    if c.error.len() == 0 { c.error = c_str(Pq.PQerrorMessage(c.db)); }
+    Pq.PQclear(res);
+    Result.Err(status)
+}
+
+// Runs a statement whose rows, if any, do not matter.
+fn exec(c: &mut Conn, sql: &str, p: &Params) -> Result<i32, i32> {
+    match run(c, sql, p) {
+        Result.Ok(res) => { Pq.PQclear(res); Result.Ok(0) }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn insert(c: &mut Conn, u: &User) -> Result<i32, i32> {
+    let p: Params = params_new(4);
+    bind_i64(&p, 0, u.id);
+    bind_text(&p, 1, u.name.as_str());
+    bind_f64(&p, 2, u.score);
+    match &u.email {
+        Option.Some(e) => bind_text(&p, 3, e.as_str()),
+        Option.None => bind_null(&p, 3),
+    }
+    exec(c, "INSERT INTO users(id, name, score, email) VALUES ($1, $2, $3, $4)", &p)
+}
+
+fn is_type(res: *mut u8, col: i32, oid: i32) -> bool { Pq.PQftype(res, col) as i32 == oid }
+
+fn select_users(c: &mut Conn, sql: &str, p: &Params) -> Result<Vec<User>, i32> {
+    let res: *mut u8 = match run(c, sql, p) {
+        Result.Ok(r) => r,
+        Result.Err(e) => { return Result.Err(e); }
+    };
+    // The bytes are read as these types, so any other type would give a wrong value.
+    if Pq.PQnfields(res) != 4 || !is_type(res, 0, OID_INT8) || !is_type(res, 1, OID_TEXT)
+        || !is_type(res, 2, OID_FLOAT8) || !is_type(res, 3, OID_TEXT) {
+        Pq.PQclear(res);
+        return Result.Err(fail(c, "42804", "the columns do not match the model"));
+    }
+    let mut out: Vec<User> = Vec.new();
+    let rows: i32 = Pq.PQntuples(res);
+    let mut row: i32 = 0;
+    while row < rows {
+        if column_is_null(res, row, 0) || column_is_null(res, row, 1) || column_is_null(res, row, 2) {
+            Pq.PQclear(res);
+            return Result.Err(fail(c, "22004", "NULL in a column the model requires"));
+        }
+        let mut email: Option<String> = Option.None;
+        if !column_is_null(res, row, 3) { email = Option.Some(column_str(res, row, 3)); }
+        out.push(User {
+            id: column_i64(res, row, 0),
+            name: column_str(res, row, 1),
+            score: column_f64(res, row, 2),
+            email: email,
+        });
+        row = row + 1;
+    }
+    Pq.PQclear(res);
+    Result.Ok(out)
+}
+
+fn select_min_score(c: &mut Conn, min: f64) -> Result<Vec<User>, i32> {
+    let p: Params = params_new(1);
+    bind_f64(&p, 0, min);
+    select_users(c, "SELECT id, name, score, email FROM users WHERE score >= $1 ORDER BY id", &p)
+}
+
+fn print_error(label: &str, c: &mut Conn) {
+    print_str(label);
+    print_str(c.state.as_str());
+    print_str(": ");
+    println_str(c.error.as_str());
+}
+
+fn demo(c: &mut Conn) -> Result<i32, i32> {
+    match exec(c, "CREATE TABLE users(id BIGINT PRIMARY KEY, name TEXT NOT NULL, score DOUBLE PRECISION, email TEXT)", &params_new(0)) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    let u1: User = User { id: 1, name: text("Ana Muñoz 🩸"), score: 9.5, email: Option.Some(text("ana@example.com")) };
+    match insert(c, &u1) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    let u2: User = User { id: 9007199254740993, name: text("x'); DROP TABLE users;--"), score: 7.25, email: Option.None };
+    match insert(c, &u2) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    let u3: User = User { id: 3, name: text("filtered out"), score: 1.0, email: Option.None };
+    match insert(c, &u3) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    // An empty string is not NULL.
+    let u4: User = User { id: -4, name: text(""), score: 5.0, email: Option.Some(text("")) };
+    match insert(c, &u4) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+
+    let users: Vec<User> = match select_min_score(c, 5.0) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e); }
+    };
+    print_users(&users);
+
+    let dup: User = User { id: 1, name: text("dup"), score: 0.0, email: Option.None };
+    match insert(c, &dup) {
+        Result.Ok(_) => { println_str("FAILED: duplicate id was accepted"); return Result.Err(0); }
+        Result.Err(_) => { print_error("expected error ", c); }
+    }
+    match exec(c, "SELEC 1", &params_new(0)) {
+        Result.Ok(_) => { println_str("FAILED: bad SQL was accepted"); return Result.Err(0); }
+        Result.Err(_) => { print_error("expected error ", c); }
+    }
+    match exec(c, "DELETE FROM users WHERE id = $1", &params_new(0)) {
+        Result.Ok(_) => { println_str("FAILED: missing parameter was accepted"); return Result.Err(0); }
+        Result.Err(_) => { print_error("expected error ", c); }
+    }
+    match select_users(c, "SELECT id::text, name, score, email FROM users", &params_new(0)) {
+        Result.Ok(_) => { println_str("FAILED: wrong column type was accepted"); return Result.Err(0); }
+        Result.Err(_) => { print_error("expected error ", c); }
+    }
+    Result.Ok(0)
+}
+
+fn main() -> i32 {
+    // Host, user, password and database come from libpq's own PG* environment variables.
+    let mut c: Conn = Conn { db: Pq.PQconnectdb(str_ptr("client_encoding=UTF8\0")), state: String.new(), error: String.new() };
+    let mut code: i32 = 1;
+    if Pq.PQstatus(c.db) != 0 {
+        c.error = c_str(Pq.PQerrorMessage(c.db));
+        print_error("FAILED to connect", &mut c);
+    } else {
+        code = match demo(&mut c) {
+            Result.Ok(_) => 0,
+            Result.Err(_) => { print_error("FAILED ", &mut c); 1 }
+        };
+    }
+    Pq.PQfinish(c.db);
+    code
+}
