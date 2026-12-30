@@ -1,18 +1,40 @@
-# Tests the ORM against throwaway servers. Nothing is published to the host or kept on disk.
+# Tests the ORM against throwaway servers. Nothing is published to the host, and `down -v` leaves
+# nothing on disk.
 name: stent-orm
 services:
-  # Not in UTC, to check that the drivers do not depend on it.
+  # Not in UTC, to check that the drivers do not depend on it. Their certificate is for the names
+  # mysql and postgres, and not for the other one that each has.
   mysql:
     extends: { file: ../prototype/compose.yml, service: mysql }
-    command: --default-time-zone=-05:00
+    command: --default-time-zone=-05:00 --ssl-ca=/certs/ca.pem --ssl-cert=/certs/server.pem --ssl-key=/certs/server.key
+    volumes: ["certs:/certs:ro"]
+    networks: { default: { aliases: [mysql-other] } }
+    depends_on: &certs
+      certs: { condition: service_completed_successfully }
   postgres:
     extends: { file: ../prototype/compose.yml, service: postgres }
-    command: -c timezone=America/Bogota
+    command: -c timezone=America/Bogota -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/certs/server.key
+    volumes: ["certs:/certs:ro"]
+    networks: { default: { aliases: [postgres-other] } }
+    depends_on: *certs
+  # Without TLS, to check that requiring it fails.
+  mysql-plain:
+    extends: { file: ../prototype/compose.yml, service: mysql }
+    command: --tls-version=
+    healthcheck:
+      # The first login needs TLS or the server's key. Later ones do not, while the server is up.
+      test: mysql -h127.0.0.1 -ustent -pstent --get-server-public-key stent -e "SELECT 1"
+  postgres-plain:
+    extends: { file: ../prototype/compose.yml, service: postgres }
+  certs:
+    image: postgres:17
+    entrypoint: bash /certs.sh
+    volumes: ["certs:/certs", "./certs.sh:/certs.sh:ro"]
   test:
     build: ../prototype
     image: stent-orm-test
     command: bash /repo/stent/test.sh
-    volumes: ["..:/repo:ro"]
+    volumes: ["..:/repo:ro", "certs:/certs:ro"]
     environment:
       PGHOST: postgres
       PGDATABASE: stent
@@ -23,3 +45,7 @@ services:
     depends_on:
       mysql: { condition: service_healthy }
       postgres: { condition: service_healthy }
+      mysql-plain: { condition: service_healthy }
+      postgres-plain: { condition: service_healthy }
+volumes:
+  certs:

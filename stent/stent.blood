@@ -39,6 +39,13 @@ pub enum Dialect { Sqlite, Mysql, Postgres }
 
 pub enum Step { Begin, Commit, Rollback }
 
+// How a connection over the network must be protected. If it cannot be, connecting is an error.
+pub enum Tls {
+    Preferred,        // encrypted if the server offers it, and otherwise in plain text without a word
+    Encrypted,        // never in plain text, but anyone in the middle can pose as the server
+    Verified(String), // and the server proves its host name, with a certificate from this CA file
+}
+
 // The only thing application code and frameworks need to know about a database.
 // Implement it to plug in a pool, a logger, or a fake for tests.
 pub trait Database {

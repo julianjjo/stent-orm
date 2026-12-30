@@ -105,3 +105,69 @@ fn sqlstates_become_common_errors() {
     assert_eq_str(contract.error_name(common_error("08P01")), "other");
     assert_eq_str(contract.error_name(common_error("42P01")), "other");
 }
+
+// ---- TLS. compose.yml says what each server and certificate is. ----
+
+fn connect_with(db: &mut Postgres, host: &str, tls: Tls) -> Result<i64, DbError> {
+    db.set_tls(tls);
+    let mut info: String = text("host=");
+    info.push_str(host);
+    // set_tls wins.
+    match &db.tls { Tls.Preferred => {} _ => info.push_str(" sslmode=disable sslrootcert=/certs/ca.pem") }
+    db.connect(info.as_str())
+}
+
+fn expect_refused(host: &str, tls: Tls) {
+    let mut db: Postgres = new();
+    match connect_with(&mut db, host, tls) {
+        Result.Ok(_) => { println_str(host); panic("connected") }
+        Result.Err(e) => assert_eq_str(contract.error_name(e), "connection"),
+    }
+    // The client stopped before the login, not our own check after it.
+    assert(db.error.len() > 0 && db.error.as_str() != "the connection is not encrypted");
+    expect_rows(&mut db, "SELECT 1", "connection");
+}
+
+// Asks the server, not the client.
+fn expect_connected(host: &str, tls: Tls, encrypted: bool) {
+    let mut db: Postgres = new();
+    match connect_with(&mut db, host, tls) {
+        Result.Ok(_) => {}
+        Result.Err(_) => { println_str(db.error.as_str()); panic("could not connect") }
+    }
+    let v: Vec<Vec<Value>> = expect_rows(&mut db, "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", "ok");
+    let row: &Vec<Value> = &v[0];
+    match &row[0] { Value.Bool(on) => assert(on == encrypted), _ => panic("ssl") }
+    db.close();
+}
+
+#[test]
+fn required_tls_never_falls_back_to_plain_text() {
+    expect_connected("postgres-plain", Tls.Preferred, false);
+    expect_refused("postgres-plain", Tls.Encrypted);
+    expect_refused("postgres-plain", Tls.Verified(text("/certs/ca.pem")));
+    expect_connected("postgres", Tls.Encrypted, true);
+}
+
+#[test]
+fn verified_tls_checks_who_the_server_is() {
+    expect_connected("postgres", Tls.Verified(text("/certs/ca.pem")), true);
+    // The same server, by a name that is not in its certificate.
+    expect_refused("postgres-other", Tls.Verified(text("/certs/ca.pem")));
+    expect_connected("postgres-other", Tls.Encrypted, true);
+    expect_refused("postgres", Tls.Verified(text("/certs/other-ca.pem")));
+    expect_refused("postgres", Tls.Verified(text("/certs/missing.pem")));
+    expect_refused("postgres", Tls.Verified(text("")));
+}
+
+#[test]
+fn an_address_is_accepted_too() {
+    let mut db: Postgres = new();
+    db.set_tls(Tls.Encrypted);
+    match db.connect("postgresql://stent:stent@postgres/stent?sslmode=disable") {
+        Result.Ok(_) => {}
+        Result.Err(_) => { println_str(db.error.as_str()); panic("could not connect") }
+    }
+    assert_eq_usize(expect_rows(&mut db, "SELECT 1", "ok").len(), 1);
+    db.close();
+}

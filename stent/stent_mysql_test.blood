@@ -113,3 +113,53 @@ fn nothing_is_saved_after_a_deadlock_until_the_rollback() {
     db.close();
     match db.transaction(Step.Begin) { Result.Ok(_) => panic("begun"), Result.Err(e) => assert_eq_str(contract.error_name(e), "connection") }
 }
+
+// ---- TLS. compose.yml says what each server and certificate is. ----
+
+fn connect_with(db: &mut Mysql, host: &str, tls: Tls) -> Result<i64, DbError> {
+    db.set_tls(tls);
+    db.connect(host, 3306, "stent", "stent", "stent")
+}
+
+fn expect_refused(host: &str, tls: Tls) {
+    let mut db: Mysql = new();
+    match connect_with(&mut db, host, tls) {
+        Result.Ok(_) => { println_str(host); panic("connected") }
+        Result.Err(e) => assert_eq_str(contract.error_name(e), "connection"),
+    }
+    // The client stopped before the login, not our own check after it.
+    assert(db.error.len() > 0 && db.error.as_str() != "the connection is not encrypted");
+    expect_rows(&mut db, "SELECT 1", "connection");
+}
+
+// Asks the server, not the client.
+fn expect_connected(host: &str, tls: Tls, encrypted: bool) {
+    let mut db: Mysql = new();
+    match connect_with(&mut db, host, tls) {
+        Result.Ok(_) => {}
+        Result.Err(_) => { println_str(db.error.as_str()); panic("could not connect") }
+    }
+    let v: Vec<Vec<Value>> = expect_rows(&mut db, "SHOW SESSION STATUS LIKE 'Ssl_cipher'", "ok");
+    let row: &Vec<Value> = &v[0];
+    match &row[1] { Value.Text(s) => assert((s.len() > 0) == encrypted), _ => panic("cipher") }
+    db.close();
+}
+
+#[test]
+fn required_tls_never_falls_back_to_plain_text() {
+    expect_connected("mysql-plain", Tls.Preferred, false);
+    expect_refused("mysql-plain", Tls.Encrypted);
+    expect_refused("mysql-plain", Tls.Verified(text("/certs/ca.pem")));
+    expect_connected("mysql", Tls.Encrypted, true);
+}
+
+#[test]
+fn verified_tls_checks_who_the_server_is() {
+    expect_connected("mysql", Tls.Verified(text("/certs/ca.pem")), true);
+    // The same server, by a name that is not in its certificate.
+    expect_refused("mysql-other", Tls.Verified(text("/certs/ca.pem")));
+    expect_connected("mysql-other", Tls.Encrypted, true);
+    expect_refused("mysql", Tls.Verified(text("/certs/other-ca.pem")));
+    expect_refused("mysql", Tls.Verified(text("/certs/missing.pem")));
+    expect_refused("mysql", Tls.Verified(text("")));
+}
