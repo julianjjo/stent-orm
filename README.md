@@ -24,6 +24,7 @@ systems language with algebraic effects and generational memory safety.
 | Required TLS, with the server's identity checked | Works, in the ORM |
 | Transactions, and rows affected by each change | Works, in the ORM |
 | Connection pool for each process, on MySQL and PostgreSQL | Works, in the ORM |
+| Memory that does not grow with each query, for processes that run for months | Works, in the ORM |
 | Dates, exact decimals, booleans and binary columns | Works, in the ORM |
 | Migrations and relations | Planned |
 | A package you can import | Not possible yet: Blood has no packages, so you copy the files |
@@ -34,7 +35,9 @@ systems language with algebraic effects and generational memory safety.
 pub fn names_with_score(db: &mut dyn Database, min: f64) -> Result<Vec<UserName>, DbError> {
     let mut q: Query = all();
     q.filter(ge("score", &min)).order_by("name").limit(10);
-    stent.find(db, &q)
+    let names: Result<Vec<UserName>, DbError> = stent.find(db, &q);
+    q.clear();
+    names
 }
 ```
 

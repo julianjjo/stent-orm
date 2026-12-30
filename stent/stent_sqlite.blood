@@ -1,7 +1,7 @@
 // SQLite, through direct FFI calls to libsqlite3.
 
 mod stent;
-use stent.{Step, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release, value_text, all_fit, write_bytes, read_bytes};
+use stent.{Step, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, c_alloc, release, enter, leave, free_buffer, free_table, free_text, settle_list, view, set_text, the_same, value_text, all_fit, write_bytes, read_bytes};
 
 bridge "C" Sq {
     fn sqlite3_open(path: *const u8, db: *mut *mut u8) -> i32;
@@ -59,9 +59,10 @@ fn common_error(code: i32) -> DbError {
 impl Sqlite {
     // path can be ":memory:".
     pub fn open(&mut self, path: &str) -> Result<i64, DbError> {
-        let path_nul: String = c_text(path);
+        let mut path_nul: String = c_text(path);
         let mut db: *mut u8 = as_ptr(0);
-        let rc: i32 = Sq.sqlite3_open(str_ptr(path_nul.as_str()), @unsafe { &mut db as *mut *mut u8 });
+        let rc: i32 = Sq.sqlite3_open(str_ptr(view(&path_nul)), @unsafe { &mut db as *mut *mut u8 });
+        free_text(&mut path_nul);
         self.db = db;
         if rc != SQLITE_OK {
             let e: DbError = self.failed();
@@ -80,12 +81,12 @@ impl Sqlite {
     }
 
     fn failed(&mut self) -> DbError {
-        self.error = c_str(Sq.sqlite3_errmsg(self.db));
+        set_text(&mut self.error, c_str(Sq.sqlite3_errmsg(self.db)));
         common_error(Sq.sqlite3_extended_errcode(self.db))
     }
 
     fn refuse(&mut self, e: DbError, msg: &str) -> DbError {
-        self.error = text(msg);
+        set_text(&mut self.error, text(msg));
         e
     }
 
@@ -101,14 +102,19 @@ impl Sqlite {
         }
         let mut st: *mut u8 = as_ptr(0);
         let mut tail: *mut u8 = as_ptr(0);
-        let sql_nul: String = c_text(sql);
-        if Sq.sqlite3_prepare_v2(self.db, str_ptr(sql_nul.as_str()), -1,
-            @unsafe { &mut st as *mut *mut u8 }, @unsafe { &mut tail as *mut *mut u8 }) != SQLITE_OK {
+        let mut sql_nul: String = c_text(sql);
+        let prepared: i32 = Sq.sqlite3_prepare_v2(self.db, str_ptr(view(&sql_nul)), -1,
+            @unsafe { &mut st as *mut *mut u8 }, @unsafe { &mut tail as *mut *mut u8 });
+        if prepared != SQLITE_OK {
+            free_text(&mut sql_nul);
             return Result.Err(self.failed());
         }
         // SQLite stops after the first statement and does not say so; the servers refuse.
-        let rest: String = c_str(@unsafe { tail as *const u8 });
-        if is_zero(st) || !is_blank(rest.as_str()) {
+        let mut rest: String = c_str(@unsafe { tail as *const u8 });
+        let single: bool = is_blank(view(&rest));
+        free_text(&mut rest);
+        free_text(&mut sql_nul); // tail pointed into it
+        if is_zero(st) || !single {
             Sq.sqlite3_finalize(st);
             return Result.Err(self.refuse(DbError.Other, "expected exactly one statement"));
         }
@@ -125,8 +131,8 @@ impl Sqlite {
                 Value.Bytes(b) => bind_bytes(st, i, &b),
                 Value.Int(n) => Sq.sqlite3_bind_int64(st, i, n),
                 Value.Float(x) => Sq.sqlite3_bind_double(st, i, x),
-                Value.Text(s) => bind_text(st, i, s.as_str()),
-                _ => { let s: String = value_text(v); bind_text(st, i, s.as_str()) }
+                Value.Text(s) => bind_text(st, i, view(&s)),
+                _ => { let s: String = value_text(v); let r: i32 = bind_text(st, i, view(&s)); free_buffer(&s); r }
             };
             if rc != SQLITE_OK {
                 let e: DbError = self.failed();
@@ -165,7 +171,7 @@ fn bind_text(st: *mut u8, i: i32, v: &str) -> i32 {
 }
 
 fn bind_bytes(st: *mut u8, i: i32, b: &Vec<u8>) -> i32 {
-    let at: u64 = alloc(b.len() as u64);
+    let at: u64 = c_alloc(b.len() as u64);
     if at == 0 { return 7; } // SQLITE_NOMEM
     write_bytes(at, b);
     let p: *mut u8 = as_ptr(at);
@@ -174,11 +180,54 @@ fn bind_bytes(st: *mut u8, i: i32, b: &Vec<u8>) -> i32 {
     rc
 }
 
+fn read_row(st: *mut u8, cols: i32) -> Vec<Value> {
+    let mut row: Vec<Value> = Vec.new();
+    let mut i: i32 = 0;
+    while i < cols {
+        let kind: i32 = Sq.sqlite3_column_type(st, i);
+        if kind == TYPE_NULL { row.push(Value.Null); }
+        else if kind == TYPE_INTEGER { row.push(Value.Int(Sq.sqlite3_column_int64(st, i))); }
+        else if kind == TYPE_FLOAT { row.push(Value.Float(Sq.sqlite3_column_double(st, i))); }
+        else if kind == TYPE_TEXT {
+            let p: *const u8 = Sq.sqlite3_column_text(st, i);
+            row.push(Value.Text(copy_str(p, Sq.sqlite3_column_bytes(st, i) as usize)));
+        }
+        // SQLITE_BLOB, the only type left.
+        else {
+            let p: *const u8 = Sq.sqlite3_column_blob(st, i);
+            row.push(Value.Bytes(read_bytes(p, Sq.sqlite3_column_bytes(st, i) as usize)));
+        }
+        i = i + 1;
+    }
+    row
+}
+
 impl Database for Sqlite {
     fn dialect(&self) -> Dialect { Dialect.Sqlite }
-    fn message(&mut self) -> &mut String { &mut self.error }
+    fn message(&mut self) -> &mut String { the_same(&mut self.error) }
 
     fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> {
+        enter();
+        let r: Result<i64, DbError> = self.execute_in(sql, params);
+        leave();
+        r
+    }
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+        enter();
+        let r: Result<i64, DbError> = self.transaction_in(step);
+        leave();
+        r
+    }
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+        enter();
+        let r: Result<Vec<Vec<Value>>, DbError> = self.query_in(sql, params);
+        leave();
+        r
+    }
+}
+
+impl Sqlite {
+    fn execute_in(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> {
         let st: *mut u8 = match self.prepare(sql, params) {
             Result.Ok(s) => s,
             Result.Err(e) => { return Result.Err(e); }
@@ -197,7 +246,7 @@ impl Database for Sqlite {
         Result.Ok(Sq.sqlite3_changes(self.db) as i64)
     }
 
-    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+    fn transaction_in(&mut self, step: Step) -> Result<i64, DbError> {
         let none: Vec<Value> = Vec.new();
         match step {
             Step.Rollback => {
@@ -208,7 +257,7 @@ impl Database for Sqlite {
         }
         // IMMEDIATE takes the write lock now, waiting for it. By default it is taken at the first
         // write, which fails at once if another connection wrote since the first read.
-        match self.execute(match step { Step.Begin => "BEGIN IMMEDIATE", Step.Commit => "COMMIT", Step.Rollback => "ROLLBACK" }, &none) {
+        match self.execute_in(match step { Step.Begin => "BEGIN IMMEDIATE", Step.Commit => "COMMIT", Step.Rollback => "ROLLBACK" }, &none) {
             Result.Ok(n) => {
                 self.open = match step { Step.Begin => true, _ => false };
                 Result.Ok(n)
@@ -217,7 +266,7 @@ impl Database for Sqlite {
         }
     }
 
-    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+    fn query_in(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
         let st: *mut u8 = match self.prepare(sql, params) {
             Result.Ok(s) => s,
             Result.Err(e) => { return Result.Err(e); }
@@ -226,33 +275,21 @@ impl Database for Sqlite {
         let mut out: Vec<Vec<Value>> = Vec.new();
         let mut rc: i32 = Sq.sqlite3_step(st);
         while rc == SQLITE_ROW {
-            let mut row: Vec<Value> = Vec.new();
-            let mut i: i32 = 0;
-            while i < cols {
-                let kind: i32 = Sq.sqlite3_column_type(st, i);
-                if kind == TYPE_NULL { row.push(Value.Null); }
-                else if kind == TYPE_INTEGER { row.push(Value.Int(Sq.sqlite3_column_int64(st, i))); }
-                else if kind == TYPE_FLOAT { row.push(Value.Float(Sq.sqlite3_column_double(st, i))); }
-                else if kind == TYPE_TEXT {
-                    let p: *const u8 = Sq.sqlite3_column_text(st, i);
-                    row.push(Value.Text(copy_str(p, Sq.sqlite3_column_bytes(st, i) as usize)));
-                }
-                // SQLITE_BLOB, the only type left.
-                else {
-                    let p: *const u8 = Sq.sqlite3_column_blob(st, i);
-                    row.push(Value.Bytes(read_bytes(p, Sq.sqlite3_column_bytes(st, i) as usize)));
-                }
-                i = i + 1;
-            }
+            enter();
+            let mut row: Vec<Value> = read_row(st, cols);
+            leave();
+            settle_list(&mut row);
             out.push(row);
             rc = Sq.sqlite3_step(st);
         }
         if rc != SQLITE_DONE {
             let e: DbError = self.failed();
             Sq.sqlite3_finalize(st);
+            free_table(&mut out);
             return Result.Err(e);
         }
         Sq.sqlite3_finalize(st);
+        settle_list(&mut out);
         Result.Ok(out)
     }
 }

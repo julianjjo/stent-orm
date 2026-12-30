@@ -35,7 +35,9 @@ fn login_work(db: &mut dyn Database, login: &Login) -> Result<bool, DbError> {
     let mut unused: Query = all();
     unused.filter(eq("id", &login.code_id)).filter(eq("used", &false)).filter(gt("expires_at", &stent.now()));
     let use_it: UseCode = UseCode { used: true };
-    match stent.update(db, &use_it, &unused) {
+    let updated: Result<i64, DbError> = stent.update(db, &use_it, &unused);
+    unused.clear();
+    match updated {
         Result.Ok(rows) => { if rows != 1 { return Result.Ok(false); } }
         Result.Err(e) => { return Result.Err(e); }
     }

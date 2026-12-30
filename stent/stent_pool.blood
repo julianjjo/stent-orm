@@ -4,7 +4,7 @@
 // no lock here would make it safe to share. A server with several processes has a pool in each.
 
 mod stent;
-use stent.{Database, DbError, Reusable, text};
+use stent.{Database, DbError, Reusable, text, enter, leave, set_text, the_same, message_of};
 
 pub struct Pool<C> {
     idle: Vec<C>,
@@ -25,18 +25,25 @@ pub fn new<C: Reusable>(max: usize, create: fn() -> C, open: fn(&mut C) -> Resul
 impl<C: Reusable> Pool<C> {
     // Calls work with a connection, and gives it back whatever the result is.
     pub fn run<I, T>(&mut self, input: &I, work: fn(&mut dyn Database, &I) -> Result<T, DbError>) -> Result<T, DbError> {
+        enter();
+        let r: Result<T, DbError> = self.run_in(input, work);
+        leave();
+        r
+    }
+
+    fn run_in<I, T>(&mut self, input: &I, work: fn(&mut dyn Database, &I) -> Result<T, DbError>) -> Result<T, DbError> {
         let one: Result<C, DbError> = self.take();
         match one {
             Result.Ok(c) => {
                 let mut db: C = c;
                 let r: Result<T, DbError> = work(db.database(), input);
-                self.error = text(db.database().message().as_str());
+                set_text(&mut self.error, message_of(db.database()));
                 let unfinished: bool = db.in_transaction();
                 self.give_back(db);
                 match r {
                     Result.Ok(v) => {
                         if unfinished {
-                            self.error = text("rolled back a transaction that was not committed");
+                            set_text(&mut self.error, text("rolled back a transaction that was not committed"));
                             return Result.Err(DbError.Other);
                         }
                         Result.Ok(v)
@@ -64,7 +71,7 @@ impl<C: Reusable> Pool<C> {
         }
         // With one thread, nobody could give one back while this waits.
         if self.taken >= self.max {
-            self.error = text("every connection of the pool is in use");
+            set_text(&mut self.error, text("every connection of the pool is in use"));
             return Result.Err(DbError.Connection);
         }
         let create: fn() -> C = self.create;
@@ -74,7 +81,7 @@ impl<C: Reusable> Pool<C> {
         match opened {
             Result.Ok(_) => { self.taken = self.taken + 1; Result.Ok(c) }
             Result.Err(e) => {
-                self.error = text(c.database().message().as_str());
+                set_text(&mut self.error, message_of(c.database()));
                 c.shut();
                 Result.Err(e)
             }
@@ -100,5 +107,5 @@ impl<C: Reusable> Pool<C> {
     }
 
     // The text of the last error, also of what run called.
-    pub fn message(&mut self) -> &mut String { &mut self.error }
+    pub fn message(&mut self) -> &mut String { the_same(&mut self.error) }
 }

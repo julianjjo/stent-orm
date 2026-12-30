@@ -117,7 +117,9 @@ bring it at the same time. The condition goes in the `update`:
 
 ```blood
 unused.filter(eq("id", &login.code_id)).filter(eq("used", &false)).filter(gt("expires_at", &stent.now()));
-match stent.update(db, &use_it, &unused) {
+let updated: Result<i64, DbError> = stent.update(db, &use_it, &unused);
+unused.clear();
+match updated {
     Result.Ok(rows) => { if rows != 1 { return Result.Ok(false); } }
 ```
 
@@ -161,6 +163,51 @@ connections from each one. The pool opens nothing until the first `run`, so it c
 SQLite has no pool: opening a file is cheap, and it has a single writer anyway. Keep one connection
 open.
 
+## Memory
+
+Blood never frees memory by itself, so a process that runs for months would grow until it is killed.
+The ORM frees everything that its operations use. What it gives to the program, the program frees:
+
+| | Frees |
+|---|---|
+| `stent.free_rows(&mut products)` | The rows of a `find`, with their texts and binaries |
+| `stent.free_table(&mut rows)` | The rows of a `db.query` |
+| `q.clear()` | What the conditions of a query hold. It is then like `all()` |
+
+```blood
+fn show(db: &mut dyn Database, min: &f64) -> Result<i64, DbError> {
+    let mut q: Query = all();
+    q.filter(ge("price", min));
+    let found: Result<Vec<Product>, DbError> = stent.find(db, &q);
+    q.clear();
+    match found {
+        Result.Ok(rows) => {
+            let mut products: Vec<Product> = rows;
+            for p in &products { println_str(p.sku.as_str()); }
+            stent.free_rows(&mut products);
+            Result.Ok(1)
+        }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+```
+
+A program that ends soon needs none of this. In one that does not:
+
+- **Do not use what you freed**, nor free it twice, nor keep one of its texts: Blood compiles it, and
+  the next query writes over it. To keep a text, copy it with `stent.text(name.as_str())`.
+- **Do not add rows or characters to what a `find` returned** and then free it. Copy it first.
+- **Your own variables also stay**, some bytes for each one in each call. `pool.run` and
+  `transaction` free those of the function that they run. In a loop of your own, call `stent.enter()`
+  before each request and `stent.leave()` after it, with the request in a function. Without them each
+  request leaves some bytes, not whole rows.
+- **Do not use `region { }` around the ORM**: with many of them, Blood takes valid references for
+  old ones and stops the program.
+- The memory of the largest result is kept for the next ones, and not given back to the system.
+
+`contract.blood` runs 600 requests on each database, with rows, errors and transactions, and fails if
+the memory grows.
+
 ## Errors
 
 `Duplicate`, `Constraint`, `Conflict` (try again), `Connection`, `Mismatch` (the column does not
@@ -201,7 +248,8 @@ framework, add logging, or fake the database in a test.
 [`example/`](../example) shows it: `shop.blood` is the application, `main.blood` runs it on the
 three databases, and `shop_test.blood` tests it with none.
 
-To store your own type in a column, implement `Column` for it.
+To store your own type in a column, implement `Column` for it. If it has a `String` or a `Vec<u8>`,
+make it in `load` with `stent.text` or `stent.copy_bytes`, and implement `release` for `free_rows`.
 
 ## Using it
 
@@ -235,6 +283,16 @@ Found with the compiler pinned in the Dockerfile:
   methods of a `dyn Database`, and the build fails in `llc`. `--no-parallel` avoids it.
 - **Calling the methods of a generic type from another generic function.** The build fails in `llc`,
   so whatever uses a `Pool` names its driver.
+- **Calling a generic function from another one**, if it does anything that depends on the type. It
+  compiles, and crashes. So `find` and the others do that part themselves, and the rest is in functions
+  that are not generic.
+- **Returning a reference to a variable of the function.** Blood allows it, but never frees that memory,
+  and later takes others at the same address for old ones.
+- **Freeing a list or text that was read with `as_str`, `get`, `first` or `last`.** Blood remembers the
+  address for ever, and a later variable there stops the program with `stale reference`. So the ORM
+  keeps that memory and uses it again.
+- **Naming a function like one of Blood's**, such as `alloc`. Another module that imports it gets
+  Blood's, without a warning.
 - **Constants in generic functions.** Depending on the rest of the program, the compiler may not find
   them (`E0801`), so the ORM has none there.
 - **Type errors in an imported module's functions** are only warnings. `test.sh` turns them into
