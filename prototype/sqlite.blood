@@ -3,6 +3,9 @@
 // of two compiler bugs described in README.md. The text comes from errmsg(db).
 // Every sqlite3_* call below is a direct FFI call from Blood; there is no C shim.
 
+mod common;
+use common.{User, str_ptr, copy_str, text, print_users};
+
 bridge "C" Sq {
     fn sqlite3_open(path: *const u8, db: *mut *mut u8) -> i32;
     fn sqlite3_close(db: *mut u8) -> i32;
@@ -26,37 +29,6 @@ const SQLITE_OK: i32 = 0;
 const SQLITE_NULL: i32 = 5;
 const SQLITE_ROW: i32 = 100;
 const SQLITE_DONE: i32 = 101;
-
-struct User {
-    id: i64,
-    name: String,
-    score: f64,
-    email: Option<String>,
-}
-
-fn str_ptr(s: &str) -> *const u8 {
-    @unsafe { s as *const u8 }
-}
-
-// Copies n bytes from C memory. String has no from-bytes constructor and
-// push(byte as char) would re-encode bytes >= 0x80, so size it, then overwrite.
-fn copy_str(p: *const u8, n: usize) -> String {
-    let mut s: String = String.new();
-    let mut i: usize = 0;
-    while i < n {
-        s.push(' ');
-        i = i + 1;
-    }
-    let src: usize = @unsafe { p as usize };
-    let dst_ptr: *const u8 = str_ptr(s.as_str());
-    let dst: usize = @unsafe { dst_ptr as usize };
-    i = 0;
-    while i < n {
-        ptr_write_u8((dst + i) as u64, ptr_read_u8((src + i) as u64));
-        i = i + 1;
-    }
-    s
-}
 
 fn errmsg(db: *mut u8) -> String {
     let p: *const u8 = Sq.sqlite3_errmsg(db);
@@ -175,12 +147,6 @@ fn select_min_score(db: *mut u8, min: f64) -> Result<Vec<User>, i32> {
     Result.Ok(out)
 }
 
-fn text(s: &str) -> String {
-    let mut o: String = String.new();
-    o.push_str(s);
-    o
-}
-
 fn demo(db: *mut u8) -> Result<i32, i32> {
     match exec(db, "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, email TEXT)") { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
     let u1: User = User { id: 1, name: text("Ana Muñoz 🩸"), score: 9.5, email: Option.Some(text("ana@example.com")) };
@@ -194,19 +160,7 @@ fn demo(db: *mut u8) -> Result<i32, i32> {
         Result.Ok(v) => v,
         Result.Err(e) => { return Result.Err(e); }
     };
-    println_int(users.len() as i32);
-    for u in &users {
-        print_i64(u.id);
-        print_str(" | ");
-        print_str(u.name.as_str());
-        print_str(" | ");
-        print_str(f64_to_string(u.score));
-        print_str(" | ");
-        match &u.email {
-            Option.Some(e) => println_str(e.as_str()),
-            Option.None => println_str("NULL"),
-        }
-    }
+    print_users(&users);
 
     let dup: User = User { id: 1, name: text("dup"), score: 0.0, email: Option.None };
     match insert(db, &dup) {

@@ -1,0 +1,327 @@
+// Blood talking to MySQL: connect, create table, insert, query. Same demo as sqlite.blood.
+// Every mysql_* call is a direct FFI call to libmysqlclient; there is no C shim.
+// Values never go into the SQL text: they travel through MYSQL_BIND, whose layout is
+// written by hand below. mysql_layout.c makes the build fail if the header disagrees.
+
+mod common;
+use common.{User, str_ptr, copy_str, text, print_users};
+
+bridge "C" My {
+    fn mysql_init(db: *mut u8) -> *mut u8;
+    fn mysql_real_connect(db: *mut u8, host: *const u8, user: *const u8, pass: *const u8,
+        name: *const u8, port: u32, socket: *const u8, flags: u64) -> *mut u8;
+    fn mysql_set_character_set(db: *mut u8, name: *const u8) -> i32;
+    fn mysql_close(db: *mut u8);
+    fn mysql_errno(db: *mut u8) -> u32;
+    fn mysql_error(db: *mut u8) -> *const u8;
+    fn mysql_stmt_init(db: *mut u8) -> *mut u8;
+    fn mysql_stmt_prepare(st: *mut u8, sql: *const u8, n: u64) -> i32;
+    fn mysql_stmt_param_count(st: *mut u8) -> u64;
+    fn mysql_stmt_field_count(st: *mut u8) -> u32;
+    fn mysql_stmt_bind_param(st: *mut u8, binds: *mut u8) -> u8;
+    fn mysql_stmt_bind_result(st: *mut u8, binds: *mut u8) -> u8;
+    fn mysql_stmt_execute(st: *mut u8) -> i32;
+    fn mysql_stmt_fetch(st: *mut u8) -> i32;
+    fn mysql_stmt_fetch_column(st: *mut u8, bind: *mut u8, i: u32, offset: u64) -> i32;
+    fn mysql_stmt_errno(st: *mut u8) -> u32;
+    fn mysql_stmt_error(st: *mut u8) -> *const u8;
+    fn mysql_stmt_close(st: *mut u8) -> u8;
+    fn calloc(n: usize, size: usize) -> *mut u8;
+    fn free(p: *mut u8);
+    fn getenv(name: *const u8) -> *const u8;
+    fn strlen(s: *const u8) -> usize;
+}
+
+const MYSQL_NO_DATA: i32 = 100;
+const MYSQL_DATA_TRUNCATED: i32 = 101;
+const CR_OUT_OF_MEMORY: i32 = 2008;
+const CR_INVALID_PARAMETER_NO: i32 = 2034;
+const CR_DATA_TRUNCATED: i32 = 2032;
+
+const TYPE_DOUBLE: i32 = 5;
+const TYPE_NULL: i32 = 6;
+const TYPE_LONGLONG: i32 = 8;
+const TYPE_STRING: i32 = 254;
+
+// MYSQL_BIND on x86-64. Keep in step with mysql_layout.c.
+const BIND_SIZE: u64 = 112;
+const BIND_LENGTH: u64 = 0;
+const BIND_IS_NULL: u64 = 8;
+const BIND_BUFFER: u64 = 16;
+const BIND_ERROR: u64 = 24;
+const BIND_BUFFER_LENGTH: u64 = 64;
+const BIND_BUFFER_TYPE: u64 = 96;
+
+// After the n MYSQL_BINDs comes one cell per bind: 8-byte value, 8-byte length,
+// is_null byte, error byte, padding.
+const CELL_SIZE: u64 = 24;
+
+// The error is copied here when it happens: closing a statement clears it in the client.
+struct Conn {
+    db: *mut u8,
+    error: String,
+}
+
+struct Binds {
+    addr: u64,
+    n: u64,
+}
+
+fn as_ptr(addr: u64) -> *mut u8 {
+    let a: usize = addr as usize;
+    @unsafe { a as *mut u8 }
+}
+
+// Blood only casts pointers to and from usize.
+fn addr_of(p: *mut u8) -> u64 {
+    let a: usize = @unsafe { p as usize };
+    a as u64
+}
+
+fn c_str(p: *const u8) -> String {
+    copy_str(p, My.strlen(p))
+}
+
+fn binds_new(n: u64) -> Binds {
+    let p: *mut u8 = My.calloc(n as usize, (BIND_SIZE + CELL_SIZE) as usize);
+    Binds { addr: addr_of(p), n: n }
+}
+
+fn bind_at(b: &Binds, i: u64) -> u64 { b.addr + i * BIND_SIZE }
+fn cell_at(b: &Binds, i: u64) -> u64 { b.addr + b.n * BIND_SIZE + i * CELL_SIZE }
+
+fn set_bind(b: &Binds, i: u64, kind: i32, buffer: u64, len: u64) {
+    let bind: u64 = bind_at(b, i);
+    ptr_write_i32(bind + BIND_BUFFER_TYPE, kind);
+    ptr_write_u64(bind + BIND_BUFFER, buffer);
+    ptr_write_u64(bind + BIND_BUFFER_LENGTH, len);
+}
+
+fn bind_i64(b: &Binds, i: u64, v: i64) {
+    ptr_write_i64(cell_at(b, i), v);
+    set_bind(b, i, TYPE_LONGLONG, cell_at(b, i), 8);
+}
+
+fn bind_f64(b: &Binds, i: u64, v: f64) {
+    ptr_write_f64(cell_at(b, i), v);
+    set_bind(b, i, TYPE_DOUBLE, cell_at(b, i), 8);
+}
+
+// Not copied: v must outlive the execute.
+fn bind_text(b: &Binds, i: u64, v: &str) {
+    let p: *const u8 = str_ptr(v);
+    let a: usize = @unsafe { p as usize };
+    set_bind(b, i, TYPE_STRING, a as u64, v.len() as u64);
+}
+
+fn bind_null(b: &Binds, i: u64) {
+    set_bind(b, i, TYPE_NULL, 0, 0);
+}
+
+// Result column. Text gets no buffer: fetch reports its length and column_str asks for it.
+fn bind_column(b: &Binds, i: u64, kind: i32) {
+    let cell: u64 = cell_at(b, i);
+    let size: u64 = if kind == TYPE_STRING { 0 } else { 8 };
+    set_bind(b, i, kind, cell, size);
+    ptr_write_u64(bind_at(b, i) + BIND_LENGTH, cell + 8);
+    ptr_write_u64(bind_at(b, i) + BIND_IS_NULL, cell + 16);
+    ptr_write_u64(bind_at(b, i) + BIND_ERROR, cell + 17);
+}
+
+fn column_i64(b: &Binds, i: u64) -> i64 { ptr_read_i64(cell_at(b, i)) }
+fn column_f64(b: &Binds, i: u64) -> f64 { ptr_read_f64(cell_at(b, i)) }
+fn column_is_null(b: &Binds, i: u64) -> bool { ptr_read_u8(cell_at(b, i) + 16) != 0 }
+fn column_lost_data(b: &Binds, i: u64) -> bool { ptr_read_u8(cell_at(b, i) + 17) != 0 }
+
+fn column_str(st: *mut u8, b: &Binds, i: u64) -> Result<String, i32> {
+    let n: u64 = ptr_read_u64(cell_at(b, i) + 8);
+    if n == 0 { return Result.Ok(String.new()); }
+    let buf: *mut u8 = My.calloc(n as usize, 1);
+    let one: Binds = binds_new(1);
+    let buf_addr: u64 = addr_of(buf);
+    set_bind(&one, 0, TYPE_STRING, buf_addr, n);
+    let rc: i32 = My.mysql_stmt_fetch_column(st, as_ptr(bind_at(&one, 0)), i as u32, 0);
+    let s: String = copy_str(@unsafe { buf as *const u8 }, n as usize);
+    My.free(as_ptr(one.addr));
+    My.free(as_ptr(buf_addr));
+    if rc != 0 { return Result.Err(rc); }
+    Result.Ok(s)
+}
+
+fn fail(c: &mut Conn, code: i32, msg: &str) -> i32 {
+    c.error = text(msg);
+    code
+}
+
+// Saves the statement's error, closes it and returns the code.
+fn stmt_fail(c: &mut Conn, st: *mut u8) -> i32 {
+    let code: i32 = My.mysql_stmt_errno(st) as i32;
+    c.error = c_str(My.mysql_stmt_error(st));
+    My.mysql_stmt_close(st);
+    code
+}
+
+fn connect(c: &mut Conn, host: *const u8, user: *const u8, pass: *const u8, name: *const u8) -> i32 {
+    let null: *const u8 = @unsafe { 0 as *const u8 };
+    let ok: *mut u8 = My.mysql_real_connect(c.db, host, user, pass, name, 0, null, 0);
+    let ok_addr: u64 = addr_of(ok);
+    if ok_addr != 0 {
+        if My.mysql_set_character_set(c.db, str_ptr("utf8mb4\0")) == 0 { return 0; }
+    }
+    c.error = c_str(My.mysql_error(c.db));
+    My.mysql_errno(c.db) as i32
+}
+
+// Prepares and executes sql. On Ok the caller closes the statement.
+fn run(c: &mut Conn, sql: &str, params: &Binds) -> Result<*mut u8, i32> {
+    let st: *mut u8 = My.mysql_stmt_init(c.db);
+    let st_addr: u64 = addr_of(st);
+    if st_addr == 0 { return Result.Err(fail(c, CR_OUT_OF_MEMORY, "out of memory")); }
+    if My.mysql_stmt_prepare(st, str_ptr(sql), sql.len() as u64) != 0 {
+        return Result.Err(stmt_fail(c, st));
+    }
+    // The client reads one bind per `?`, so a short array would be read out of bounds.
+    if My.mysql_stmt_param_count(st) != params.n {
+        My.mysql_stmt_close(st);
+        return Result.Err(fail(c, CR_INVALID_PARAMETER_NO, "wrong number of parameters"));
+    }
+    if params.n > 0 {
+        if My.mysql_stmt_bind_param(st, as_ptr(params.addr)) != 0 {
+            return Result.Err(stmt_fail(c, st));
+        }
+    }
+    if My.mysql_stmt_execute(st) != 0 { return Result.Err(stmt_fail(c, st)); }
+    Result.Ok(st)
+}
+
+// Runs a statement that returns no rows. Frees params.
+fn exec(c: &mut Conn, sql: &str, params: &Binds) -> Result<i32, i32> {
+    let r: Result<*mut u8, i32> = run(c, sql, params);
+    My.free(as_ptr(params.addr));
+    match r {
+        Result.Ok(st) => { My.mysql_stmt_close(st); Result.Ok(0) }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn insert(c: &mut Conn, u: &User) -> Result<i32, i32> {
+    let p: Binds = binds_new(4);
+    bind_i64(&p, 0, u.id);
+    bind_text(&p, 1, u.name.as_str());
+    bind_f64(&p, 2, u.score);
+    match &u.email {
+        Option.Some(e) => bind_text(&p, 3, e.as_str()),
+        Option.None => bind_null(&p, 3),
+    }
+    exec(c, "INSERT INTO users(id, name, score, email) VALUES (?, ?, ?, ?)", &p)
+}
+
+// Reads the current row, whose columns are bound to b.
+fn read_user(st: *mut u8, b: &Binds) -> Result<User, i32> {
+    // Text is always "truncated" here; a number that does not fit is a real loss.
+    if column_lost_data(b, 0) || column_lost_data(b, 2) { return Result.Err(CR_DATA_TRUNCATED); }
+    let name: String = match column_str(st, b, 1) {
+        Result.Ok(s) => s,
+        Result.Err(e) => { return Result.Err(e); }
+    };
+    let mut email: Option<String> = Option.None;
+    if !column_is_null(b, 3) {
+        match column_str(st, b, 3) {
+            Result.Ok(s) => { email = Option.Some(s); }
+            Result.Err(e) => { return Result.Err(e); }
+        }
+    }
+    Result.Ok(User { id: column_i64(b, 0), name: name, score: column_f64(b, 2), email: email })
+}
+
+fn select_min_score(c: &mut Conn, min: f64) -> Result<Vec<User>, i32> {
+    let p: Binds = binds_new(1);
+    bind_f64(&p, 0, min);
+    let r: Result<*mut u8, i32> = run(c, "SELECT id, name, score, email FROM users WHERE score >= ? ORDER BY id", &p);
+    My.free(as_ptr(p.addr));
+    let st: *mut u8 = match r {
+        Result.Ok(s) => s,
+        Result.Err(e) => { return Result.Err(e); }
+    };
+    let b: Binds = binds_new(My.mysql_stmt_field_count(st) as u64);
+    bind_column(&b, 0, TYPE_LONGLONG);
+    bind_column(&b, 1, TYPE_STRING);
+    bind_column(&b, 2, TYPE_DOUBLE);
+    bind_column(&b, 3, TYPE_STRING);
+    let mut out: Vec<User> = Vec.new();
+    let mut rc: i32 = My.mysql_stmt_bind_result(st, as_ptr(b.addr)) as i32;
+    let mut lost: i32 = 0;
+    if rc == 0 { rc = My.mysql_stmt_fetch(st); }
+    while lost == 0 && (rc == 0 || rc == MYSQL_DATA_TRUNCATED) {
+        match read_user(st, &b) {
+            Result.Ok(u) => { out.push(u); rc = My.mysql_stmt_fetch(st); }
+            Result.Err(e) => { lost = e; }
+        }
+    }
+    My.free(as_ptr(b.addr));
+    if lost != 0 {
+        My.mysql_stmt_close(st);
+        return Result.Err(fail(c, lost, "a column could not be read without losing data"));
+    }
+    if rc != MYSQL_NO_DATA { return Result.Err(stmt_fail(c, st)); }
+    My.mysql_stmt_close(st);
+    Result.Ok(out)
+}
+
+fn print_error(label: &str, code: i32, c: &mut Conn) {
+    print_str(label);
+    print_int(code);
+    print_str(": ");
+    println_str(c.error.as_str());
+}
+
+fn demo(c: &mut Conn) -> Result<i32, i32> {
+    match exec(c, "CREATE TABLE users(id BIGINT PRIMARY KEY, name TEXT NOT NULL, score DOUBLE, email TEXT) CHARACTER SET utf8mb4", &binds_new(0)) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    let u1: User = User { id: 1, name: text("Ana Muñoz 🩸"), score: 9.5, email: Option.Some(text("ana@example.com")) };
+    match insert(c, &u1) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    let u2: User = User { id: 9007199254740993, name: text("x'); DROP TABLE users;--"), score: 7.25, email: Option.None };
+    match insert(c, &u2) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    let u3: User = User { id: 3, name: text("filtered out"), score: 1.0, email: Option.None };
+    match insert(c, &u3) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    // An empty string is not NULL.
+    let u4: User = User { id: -4, name: text(""), score: 5.0, email: Option.Some(text("")) };
+    match insert(c, &u4) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+
+    let users: Vec<User> = match select_min_score(c, 5.0) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e); }
+    };
+    print_users(&users);
+
+    let dup: User = User { id: 1, name: text("dup"), score: 0.0, email: Option.None };
+    match insert(c, &dup) {
+        Result.Ok(_) => { println_str("FAILED: duplicate id was accepted"); return Result.Err(0); }
+        Result.Err(e) => { print_error("expected error ", e, c); }
+    }
+    match exec(c, "SELEC 1", &binds_new(0)) {
+        Result.Ok(_) => { println_str("FAILED: bad SQL was accepted"); return Result.Err(0); }
+        Result.Err(e) => { print_error("expected error ", e, c); }
+    }
+    match exec(c, "DELETE FROM users WHERE id = ?", &binds_new(0)) {
+        Result.Ok(_) => { println_str("FAILED: missing parameter was accepted"); return Result.Err(0); }
+        Result.Err(e) => { print_error("expected error ", e, c); }
+    }
+    Result.Ok(0)
+}
+
+fn main() -> i32 {
+    let mut c: Conn = Conn { db: My.mysql_init(as_ptr(0)), error: String.new() };
+    let rc: i32 = connect(&mut c, My.getenv(str_ptr("MYSQL_HOST\0")), My.getenv(str_ptr("MYSQL_USER\0")),
+        My.getenv(str_ptr("MYSQL_PASSWORD\0")), My.getenv(str_ptr("MYSQL_DATABASE\0")));
+    let mut code: i32 = 1;
+    if rc != 0 {
+        print_error("FAILED to connect ", rc, &mut c);
+    } else {
+        code = match demo(&mut c) {
+            Result.Ok(_) => 0,
+            Result.Err(e) => { print_error("FAILED ", e, &mut c); 1 }
+        };
+    }
+    My.mysql_close(c.db);
+    code
+}
