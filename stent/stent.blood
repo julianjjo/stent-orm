@@ -583,7 +583,8 @@ impl Query {
         self.order.push(Order { column: text(column), desc: true });
         self
     }
-    pub fn limit(&mut self, n: i64) -> &mut Query { self.max = n; self }
+    // A negative one is BadQuery, and not "no limit": in a delete, that would be the whole table.
+    pub fn limit(&mut self, n: i64) -> &mut Query { self.max = if n < 0 { -2 } else { n }; self }
 
     // Gives back its memory, which Blood never does, and leaves it like all().
     pub fn clear(&mut self) {
@@ -824,6 +825,7 @@ fn read_rows(db: &mut dyn Database, table: &str, cols: &mut Fields, q: &Query) -
         if q.order[i].desc { sql.add(" DESC"); }
         i = i + 1;
     }
+    if q.max < -1 { set_text(&mut sql.refused, text("the limit is negative")); }
     if q.max >= 0 {
         sql.add(" LIMIT ");
         sql.param(&Value.Int(q.max));
@@ -926,7 +928,7 @@ fn delete_in(db: &mut dyn Database, table: &str, q: &Query) -> Result<i64, DbErr
 }
 
 // Only MySQL has UPDATE ... LIMIT. Ignoring the limit would change more rows than asked.
-fn has_order(q: &Query) -> bool { q.max >= 0 || q.order.len() > 0 }
+fn has_order(q: &Query) -> bool { q.max != -1 || q.order.len() > 0 }
 
 // Runs work in a transaction: all of it is kept if it returns Ok, and none if it returns Err.
 // input is whatever work needs. It is a parameter because a Blood closure that captures variables

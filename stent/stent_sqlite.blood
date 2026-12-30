@@ -71,7 +71,11 @@ impl Sqlite {
         }
         // Wait for another connection's write instead of failing at once.
         Sq.sqlite3_busy_timeout(db, 5000);
-        Result.Ok(0)
+        // SQLite ignores foreign keys unless each connection asks for them.
+        let none: Vec<Value> = Vec.new();
+        let r: Result<i64, DbError> = self.execute("PRAGMA foreign_keys = ON", &none);
+        match &r { Result.Ok(_) => {} Result.Err(_) => self.close() }
+        r
     }
 
     pub fn close(&mut self) {

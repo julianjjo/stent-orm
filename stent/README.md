@@ -91,8 +91,25 @@ a condition, and checking that it returned 1.
 For anything else there is `db.execute(sql, &params)` and `db.query(sql, &params)`, where the
 placeholders are the database's own.
 
+A negative `limit` is `BadQuery`, so that a wrong calculation does not become "every row".
+
+**MySQL compares texts without case or accents**, unless the column says otherwise: `eq("code", ...)` with
+`ana` also finds `ANA` and `Aná`, and a unique key takes them for the same. SQLite and PostgreSQL do
+not. If it matters, as in codes and tokens, declare the column with an exact comparison, such as
+`code VARCHAR(40) COLLATE utf8mb4_bin`.
+
 Values never go into the SQL. Table and column names do, so they are quoted and can only have
 ASCII letters, digits and `_`; anything else is `DbError.BadQuery`.
+
+### What the drivers ask the database for
+
+So that wrong data is an error on the three databases, and not something that you find out later:
+
+- **MySQL: the strict mode.** Without it, a text that is too long is cut and a number that does not fit is
+  changed, with no error. The rest of the server's `sql_mode` stays.
+- **SQLite: foreign keys.** It ignores them unless each connection turns them on. `DROP TABLE` then also
+  deletes the children declared `ON DELETE CASCADE`. To rebuild a table, run
+  `PRAGMA foreign_keys = OFF` before, outside a transaction, and `ON` after.
 
 ## Transactions
 
