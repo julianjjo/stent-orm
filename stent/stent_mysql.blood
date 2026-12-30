@@ -33,6 +33,8 @@ bridge "C" My {
     fn mysql_stmt_errno(st: *mut u8) -> u32;
     fn mysql_stmt_error(st: *mut u8) -> *const u8;
     fn mysql_stmt_close(st: *mut u8) -> u8;
+    fn mysql_ping(db: *mut u8) -> i32;
+    fn mysql_reset_connection(db: *mut u8) -> i32;
 }
 
 const MYSQL_NO_DATA: i32 = 100;
@@ -458,5 +460,26 @@ impl Database for Mysql {
             Result.Ok(rows) => { My.mysql_stmt_close(st); Result.Ok(rows) }
             Result.Err(e) => Result.Err(e),
         }
+    }
+}
+
+impl stent.Reusable for Mysql {
+    fn is_alive(&mut self) -> bool { !is_zero(self.db) && My.mysql_ping(self.db) == 0 }
+    fn in_transaction(&self) -> bool { self.open }
+    fn shut(&mut self) { self.close(); }
+    fn database(&mut self) -> &mut dyn Database { self as &mut dyn Database }
+
+    // The server rolls back, frees locks and temporary tables, and forgets the settings, also the
+    // ones that connect made.
+    fn reset(&mut self) -> Result<i64, DbError> {
+        if is_zero(self.db) { return Result.Err(self.refuse(DbError.Connection, "not connected")); }
+        let utf8: String = c_text("utf8mb4");
+        if My.mysql_reset_connection(self.db) != 0 || My.mysql_set_character_set(self.db, str_ptr(utf8.as_str())) != 0 {
+            self.error = c_str(My.mysql_error(self.db));
+            return Result.Err(DbError.Connection);
+        }
+        self.open = false;
+        self.lost = false;
+        self.plain("SET time_zone = '+00:00'")
     }
 }

@@ -1,0 +1,71 @@
+// The shop on a pool of connections, on the database named by the first argument: mysql or
+// postgres. shop.blood does not change.
+
+mod stent;
+mod stent_pool;
+mod stent_mysql;
+mod stent_postgres;
+mod shop;
+use stent.{Database, DbError, Value, text};
+use stent_pool.{Pool};
+use stent_mysql.{Mysql};
+use stent_postgres.{Postgres};
+
+fn open_mysql(db: &mut Mysql) -> Result<i64, DbError> { db.connect("mysql", 3306, "stent", "stent", "stent") }
+fn open_postgres(db: &mut Postgres) -> Result<i64, DbError> { db.connect("") }
+
+// One request: any function that gets a Database.
+fn sell(db: &mut dyn Database, sku: &String) -> Result<bool, DbError> { shop.sell_last(db, sku) }
+
+fn run_sql(db: &mut dyn Database, sql: &String) -> Result<i64, DbError> {
+    let none: Vec<Value> = Vec.new();
+    db.execute(sql.as_str(), &none)
+}
+
+fn count(sold: Result<bool, DbError>) -> i64 {
+    match sold {
+        Result.Ok(yes) => { if yes { return 1; } }
+        Result.Err(_) => { println_str("sell failed"); }
+    }
+    0
+}
+fn check(r: Result<i64, DbError>) { match r { Result.Ok(_) => {} Result.Err(_) => panic("setup failed") } }
+
+const DROP: &str = "DROP TABLE IF EXISTS products";
+const CREATE: &str = "CREATE TABLE products(sku VARCHAR(20) PRIMARY KEY, price DOUBLE PRECISION NOT NULL, stock BIGINT NOT NULL, weight DOUBLE PRECISION)";
+const LAMP: &str = "INSERT INTO products VALUES ('LAMP', 12.5, 1, NULL)";
+
+fn main() -> i32 {
+    let sku: String = text("LAMP");
+    let mut sold: i64 = 0;
+    let mut requests: i64 = 0;
+    if args_get(1) == "mysql" {
+        let mut pool: Pool<Mysql> = stent_pool.new(5, stent_mysql.new, open_mysql);
+        check(pool.run(&text(DROP), run_sql));
+        check(pool.run(&text(CREATE), run_sql));
+        check(pool.run(&text(LAMP), run_sql));
+        while requests < 1000 {
+            let r: Result<bool, DbError> = pool.run(&sku, sell);
+            sold = sold + count(r);
+            requests = requests + 1;
+        }
+        check(pool.run(&text(DROP), run_sql));
+        pool.close();
+    } else {
+        let mut pool: Pool<Postgres> = stent_pool.new(5, stent_postgres.new, open_postgres);
+        check(pool.run(&text(DROP), run_sql));
+        check(pool.run(&text(CREATE), run_sql));
+        check(pool.run(&text(LAMP), run_sql));
+        while requests < 1000 {
+            let r: Result<bool, DbError> = pool.run(&sku, sell);
+            sold = sold + count(r);
+            requests = requests + 1;
+        }
+        check(pool.run(&text(DROP), run_sql));
+        pool.close();
+    }
+    print_i64(requests);
+    print_str(" requests, lamps sold: ");
+    println_i64(sold);
+    0
+}

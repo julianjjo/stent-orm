@@ -1,0 +1,249 @@
+// Tests of stent_pool.blood with the servers of compose.yml. Run by prototype/unit.sh, which
+// appends them to it.
+mod stent_mysql;
+mod stent_postgres;
+mod contract;
+use stent.{Step, Value};
+use stent_mysql.{Mysql};
+use stent_postgres.{Postgres};
+
+fn open_mysql(db: &mut Mysql) -> Result<i64, DbError> { db.connect("mysql", 3306, "stent", "stent", "stent") }
+fn open_postgres(db: &mut Postgres) -> Result<i64, DbError> { db.connect("") }
+
+// The same tests for both pools. Not a generic function because one that calls the methods of a
+// generic type does not compile.
+trait Subject {
+    fn run(&mut self, sql: &str, work: fn(&mut dyn Database, &String) -> Result<i64, DbError>) -> Result<i64, DbError>;
+    fn take(&mut self) -> Result<i64, DbError>; // to the end of the ones held
+    fn held(&mut self, i: usize) -> &mut dyn Database;
+    fn give_back(&mut self); // the last one held
+    fn error(&mut self) -> &mut String;
+    fn idle(&self) -> usize;
+    fn close(&mut self);
+}
+struct MyPool { pool: Pool<Mysql>, held: Vec<Mysql> }
+impl Subject for MyPool {
+    fn run(&mut self, sql: &str, work: fn(&mut dyn Database, &String) -> Result<i64, DbError>) -> Result<i64, DbError> { self.pool.run(&text(sql), work) }
+    fn take(&mut self) -> Result<i64, DbError> {
+        let r: Result<Mysql, DbError> = self.pool.take();
+        match r { Result.Ok(c) => { self.held.push(c); Result.Ok(0) } Result.Err(e) => Result.Err(e) }
+    }
+    fn held(&mut self, i: usize) -> &mut dyn Database { &mut self.held[i] as &mut dyn Database }
+    fn give_back(&mut self) { match self.held.pop() { Option.Some(c) => self.pool.give_back(c), Option.None => panic("none held") } }
+    fn error(&mut self) -> &mut String { self.pool.message() }
+    fn idle(&self) -> usize { self.pool.idle.len() }
+    fn close(&mut self) { self.pool.close(); }
+}
+struct PgPool { pool: Pool<Postgres>, held: Vec<Postgres> }
+impl Subject for PgPool {
+    fn run(&mut self, sql: &str, work: fn(&mut dyn Database, &String) -> Result<i64, DbError>) -> Result<i64, DbError> { self.pool.run(&text(sql), work) }
+    fn take(&mut self) -> Result<i64, DbError> {
+        let r: Result<Postgres, DbError> = self.pool.take();
+        match r { Result.Ok(c) => { self.held.push(c); Result.Ok(0) } Result.Err(e) => Result.Err(e) }
+    }
+    fn held(&mut self, i: usize) -> &mut dyn Database { &mut self.held[i] as &mut dyn Database }
+    fn give_back(&mut self) { match self.held.pop() { Option.Some(c) => self.pool.give_back(c), Option.None => panic("none held") } }
+    fn error(&mut self) -> &mut String { self.pool.message() }
+    fn idle(&self) -> usize { self.pool.idle.len() }
+    fn close(&mut self) { self.pool.close(); }
+}
+fn my(max: usize) -> MyPool { MyPool { pool: new(max, stent_mysql.new, open_mysql), held: Vec.new() } }
+fn pg(max: usize) -> PgPool { PgPool { pool: new(max, stent_postgres.new, open_postgres), held: Vec.new() } }
+
+// What application code looks like: it does not know that there is a pool.
+fn ask(db: &mut dyn Database, sql: &String) -> Result<i64, DbError> {
+    let none: Vec<Value> = Vec.new();
+    match db.query(sql.as_str(), &none) {
+        Result.Ok(rows) => {
+            let row: &Vec<Value> = &rows[0];
+            match &row[0] { Value.Int(n) => Result.Ok(n), _ => panic("not a number") }
+        }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+fn change(db: &mut dyn Database, sql: &String) -> Result<i64, DbError> {
+    let none: Vec<Value> = Vec.new();
+    db.execute(sql.as_str(), &none)
+}
+fn begin_and_change(db: &mut dyn Database, sql: &String) -> Result<i64, DbError> {
+    match db.transaction(Step.Begin) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    change(db, sql)
+}
+
+fn ok(s: &mut dyn Subject, r: Result<i64, DbError>) -> i64 {
+    match r { Result.Ok(n) => n, Result.Err(_) => { println_str(s.error().as_str()); panic("error") } }
+}
+fn asked(s: &mut dyn Subject, sql: &str) -> i64 {
+    let r: Result<i64, DbError> = s.run(sql, ask);
+    ok(s, r)
+}
+fn changed(s: &mut dyn Subject, sql: &str) {
+    let r: Result<i64, DbError> = s.run(sql, change);
+    ok(s, r);
+}
+fn taken(s: &mut dyn Subject) {
+    let r: Result<i64, DbError> = s.take();
+    ok(s, r);
+}
+fn asked_held(s: &mut dyn Subject, i: usize, sql: &str) -> i64 {
+    let r: Result<i64, DbError> = ask(s.held(i), &text(sql));
+    ok(s, r)
+}
+fn expect_error(r: Result<i64, DbError>, name: &str) {
+    match r { Result.Ok(_) => assert_eq_str("ok", name), Result.Err(e) => assert_eq_str(contract.error_name(e), name) }
+}
+
+const MYSQL_ID: &str = "SELECT CONNECTION_ID()";
+const POSTGRES_ID: &str = "SELECT pg_backend_pid()";
+const FULL: &str = "every connection of the pool is in use";
+const UNFINISHED: &str = "rolled back a transaction that was not committed";
+
+fn reuses_and_limits(s: &mut dyn Subject, id: &str, kill: &str) {
+    let first: i64 = asked(s, id);
+    assert_eq_i64(asked(s, id), first);
+    // Two at once are two connections, and there is no third until one comes back.
+    taken(s);
+    taken(s);
+    assert_eq_i64(asked_held(s, 0, id), first);
+    let second: i64 = asked_held(s, 1, id);
+    assert(second != first);
+    expect_error(s.take(), "connection");
+    assert_eq_str(s.error().as_str(), FULL);
+    s.give_back();
+    assert_eq_i64(asked(s, id), second);
+    // One that dies while it is idle is not handed out again.
+    let mut sql: String = text(kill);
+    sql.push_str(i64_to_string(second));
+    let killed: Result<i64, DbError> = change(s.held(0), &sql);
+    ok(s, killed);
+    let third: i64 = asked(s, id);
+    assert(third != second && third != first);
+    s.give_back();
+    assert_eq_usize(s.idle(), 2);
+    s.close();
+    assert_eq_usize(s.idle(), 0);
+    // It opens new ones if it is used again.
+    asked(s, id);
+    s.close();
+}
+
+#[test]
+fn mysql_connections_are_reused_up_to_the_limit() {
+    let mut s: MyPool = my(2);
+    reuses_and_limits(&mut s as &mut dyn Subject, MYSQL_ID, "KILL ");
+}
+#[test]
+fn postgres_connections_are_reused_up_to_the_limit() {
+    let mut s: PgPool = pg(2);
+    // Waits until it is really gone.
+    reuses_and_limits(&mut s as &mut dyn Subject, POSTGRES_ID, "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = ");
+}
+
+fn survives_errors(s: &mut dyn Subject, id: &str, die: &str) {
+    let first: i64 = asked(s, id);
+    // More errors than connections, and the text of each one is kept.
+    let mut i: i32 = 0;
+    while i < 3 {
+        expect_error(s.run("SELECT nope", ask), "other");
+        assert(s.error().len() > 0 && s.error().as_str() != FULL);
+        i = i + 1;
+    }
+    assert_eq_i64(asked(s, id), first);
+    // One that dies while it is in use is replaced.
+    match s.run(die, change) { Result.Ok(_) => panic("still alive"), Result.Err(_) => {} }
+    assert_eq_usize(s.idle(), 0);
+    assert(asked(s, id) != first);
+    s.close();
+}
+
+#[test]
+fn mysql_errors_do_not_lose_connections() {
+    let mut s: MyPool = my(1);
+    survives_errors(&mut s as &mut dyn Subject, MYSQL_ID, "KILL CONNECTION_ID()");
+}
+#[test]
+fn postgres_errors_do_not_lose_connections() {
+    let mut s: PgPool = pg(1);
+    survives_errors(&mut s as &mut dyn Subject, POSTGRES_ID, "SELECT pg_terminate_backend(pg_backend_pid())");
+}
+
+// What one use leaves behind must not reach the next one, which is on the same connection.
+fn leaves_nothing_behind(s: &mut dyn Subject, id: &str, settings: &str, lock: &str) {
+    changed(s, "DROP TABLE IF EXISTS pooled");
+    changed(s, "CREATE TABLE pooled(a INTEGER)");
+    let first: i64 = asked(s, id);
+    // It said Ok, but it never committed: nobody must believe that it was saved.
+    expect_error(s.run("INSERT INTO pooled VALUES (1)", begin_and_change), "other");
+    assert_eq_str(s.error().as_str(), UNFINISHED);
+    match s.run("INSERT INTO nope VALUES (1)", begin_and_change) { Result.Ok(_) => panic("no error"), Result.Err(_) => {} }
+    assert(s.error().as_str() != UNFINISHED);
+    changed(s, "INSERT INTO pooled VALUES (2)");
+    changed(s, "CREATE TEMPORARY TABLE leftover(a INTEGER)");
+    match s.run("SELECT COUNT(*) FROM leftover", ask) { Result.Ok(_) => panic("temporary table"), Result.Err(_) => {} }
+    changed(s, settings);
+    assert_eq_i64(asked(s, id), first);
+    // From another connection, which only sees what was committed.
+    taken(s);
+    taken(s);
+    assert_eq_i64(asked_held(s, 1, "SELECT a FROM pooled ORDER BY a"), 2);
+    assert_eq_i64(asked_held(s, 1, lock), 1);
+    assert_eq_i64(asked_held(s, 0, lock), 0);
+    s.give_back();
+    assert_eq_i64(asked_held(s, 0, lock), 1);
+    s.give_back();
+    changed(s, "DROP TABLE pooled");
+}
+
+#[test]
+fn mysql_connections_come_back_clean() {
+    let mut s: MyPool = my(2);
+    leaves_nothing_behind(&mut s as &mut dyn Subject, MYSQL_ID, "SET time_zone = '-05:00', NAMES latin1", "SELECT GET_LOCK('stent', 0)");
+    assert_eq_i64(asked(&mut s as &mut dyn Subject, "SELECT TIMESTAMPDIFF(HOUR, UTC_TIMESTAMP(), NOW())"), 0);
+    assert_eq_i64(asked(&mut s as &mut dyn Subject, "SELECT CHAR_LENGTH('ñ')"), 1);
+    s.close();
+}
+#[test]
+fn postgres_connections_come_back_clean() {
+    let mut s: PgPool = pg(2);
+    leaves_nothing_behind(&mut s as &mut dyn Subject, POSTGRES_ID, "SET TIME ZONE 'America/Bogota'", "SELECT pg_try_advisory_lock(1)::int");
+    assert_eq_i64(asked(&mut s as &mut dyn Subject, "SELECT extract(timezone FROM now())::int"), 0);
+    s.close();
+}
+
+// Everything a driver must do, transactions included, and also on a connection used before.
+fn whole_contract(db: &mut dyn Database, sql: &String) -> Result<i64, DbError> { contract.run(db); Result.Ok(1) }
+fn holds_twice(s: &mut dyn Subject) {
+    let a: Result<i64, DbError> = s.run("", whole_contract);
+    ok(s, a);
+    let b: Result<i64, DbError> = s.run("", whole_contract);
+    ok(s, b);
+    assert_eq_usize(s.idle(), 1);
+    s.close();
+}
+
+#[test]
+fn a_pooled_mysql_is_a_database_like_any_other() { let mut s: MyPool = my(1); holds_twice(&mut s as &mut dyn Subject); }
+#[test]
+fn a_pooled_postgres_is_a_database_like_any_other() { let mut s: PgPool = pg(1); holds_twice(&mut s as &mut dyn Subject); }
+
+fn wrong_password(db: &mut Mysql) -> Result<i64, DbError> { db.connect("mysql", 3306, "stent", "wrong", "stent") }
+
+#[test]
+fn a_failed_connection_says_why_and_does_not_use_up_the_limit() {
+    let mut s: MyPool = MyPool { pool: new(1, stent_mysql.new, wrong_password), held: Vec.new() };
+    let mut i: i32 = 0;
+    while i < 2 {
+        expect_error(s.run(MYSQL_ID, ask), "connection");
+        assert(s.error().len() > 0 && s.error().as_str() != FULL);
+        i = i + 1;
+    }
+}
+
+#[test]
+fn a_connection_that_is_not_open_cannot_be_reused() {
+    let mut m: Mysql = stent_mysql.new();
+    let mut p: Postgres = stent_postgres.new();
+    assert(!m.is_alive() && !p.is_alive());
+    expect_error(m.reset(), "connection");
+    expect_error(p.reset(), "connection");
+}

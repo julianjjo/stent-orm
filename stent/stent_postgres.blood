@@ -399,3 +399,23 @@ impl Database for Postgres {
         Result.Ok(out)
     }
 }
+
+impl stent.Reusable for Postgres {
+    fn is_alive(&mut self) -> bool {
+        let none: Vec<Value> = Vec.new();
+        match self.execute("SELECT 1", &none) { Result.Ok(_) => true, Result.Err(_) => false }
+    }
+    fn in_transaction(&self) -> bool { !is_zero(self.db) && Pq.PQtransactionStatus(self.db) != 0 }
+    fn shut(&mut self) { self.close(); }
+    fn database(&mut self) -> &mut dyn Database { self as &mut dyn Database }
+
+    fn reset(&mut self) -> Result<i64, DbError> {
+        if self.in_transaction() {
+            match self.transaction(Step.Rollback) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+        }
+        let none: Vec<Value> = Vec.new();
+        // Locks, temporary tables and settings, also the one that connect made.
+        match self.execute("DISCARD ALL", &none) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+        self.execute("SET TIME ZONE 'UTC'", &none)
+    }
+}
