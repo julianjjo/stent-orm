@@ -1,4 +1,4 @@
-// Tests of mysql.blood that need a server. check_mysql.sh runs them with unit.sh.
+// Tests of mysql.blood that need a server. Run by unit.sh in the `unit` service of compose.yml.
 // Each one works on its own temporary table, which hides the real `users`.
 
 fn code(r: Result<i32, i32>) -> i32 {
@@ -132,6 +132,16 @@ fn an_id_that_does_not_fit_is_an_error() {
     assert_eq_int(code(exec(&mut c, "INSERT INTO users VALUES (1, 'a', 1, NULL), (18446744073709551615, 'b', 1, NULL)", &binds_new(0))), 0);
     assert_eq_int(select_code(select_min_score(&mut c, 0.0)), 2032);
     assert_eq_str(c.error.as_str(), "a column could not be read without losing data");
+}
+
+#[test]
+fn null_in_a_required_column_is_an_error() {
+    let mut c: Conn = connected("CREATE TEMPORARY TABLE users(id BIGINT, name TEXT, score DOUBLE, email TEXT)");
+    assert_eq_int(code(exec(&mut c, "INSERT INTO users VALUES (1, 'first', 1, NULL), (2, NULL, 1, NULL)", &binds_new(0))), 0);
+    assert_eq_int(select_code(select_min_score(&mut c, 0.0)), 1048);
+    assert_eq_str(c.error.as_str(), "NULL in a column the model requires");
+    assert_eq_int(code(exec(&mut c, "UPDATE users SET id = NULL, name = 'x' WHERE id = 2", &binds_new(0))), 0);
+    assert_eq_int(select_code(select_min_score(&mut c, 0.0)), 1048);
 }
 
 #[test]

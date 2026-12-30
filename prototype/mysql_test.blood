@@ -178,6 +178,19 @@ fn read_user_reads_a_null_email_as_none() {
 }
 
 #[test]
+fn read_user_rejects_null_in_each_required_column() {
+    let id: Binds = row_binds();
+    ptr_write_u8(cell_at(&id, 0) + 16, 1);
+    assert_eq_int(read_code(&id), 1048);
+    let name: Binds = row_binds();
+    ptr_write_u8(cell_at(&name, 1) + 16, 1);
+    assert_eq_int(read_code(&name), 1048);
+    let score: Binds = row_binds();
+    ptr_write_u8(cell_at(&score, 2) + 16, 1);
+    assert_eq_int(read_code(&score), 1048);
+}
+
+#[test]
 fn read_user_rejects_a_number_that_did_not_fit() {
     let id: Binds = row_binds();
     ptr_write_u8(cell_at(&id, 0) + 17, 1);

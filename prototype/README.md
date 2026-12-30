@@ -29,14 +29,22 @@ libpq 16.16.
 ## Tests
 
 ```
-docker run --rm stent-proto bash unit.sh
+docker compose -f prototype/compose.yml run --build --rm unit
+docker compose -f prototype/compose.yml down
 ```
 
-runs the `#[test]` functions of `common_test`, `sqlite_test`, `mysql_test` and `postgres_test`, which
-need no server: SQLite runs in memory, and the other two test the memory they exchange with the client
-library and the errors it returns. Name some to run only those: `bash unit.sh sqlite_test`.
-`mysql_server_test` and `postgres_server_test` need a server, so the two compose checks run them.
-`unit.sh` says why it does not use `blood test`.
+runs every `#[test]` function in the `*_test.blood` files and fails if they run less than 90% of the
+lines of `common.blood`, `sqlite.blood`, `mysql.blood` and `postgres.blood`, without counting `demo`
+and `main`. It lists the lines that did not run. The minimum is `MIN_COVERAGE` in `compose.yml`.
+
+Only the `*_server_test` files need a server. To run the rest, or the ones you name, with no minimum:
+
+```
+docker run --rm stent-proto bash unit.sh
+docker run --rm stent-proto bash unit.sh sqlite_test
+```
+
+`unit.sh` explains why it does not use `blood test`, and how it measures coverage.
 
 ## How MySQL differs from SQLite
 

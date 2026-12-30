@@ -22,6 +22,22 @@ services:
       MYSQL_HOST: mysql
     depends_on:
       mysql: { condition: service_healthy }
+  # Every unit test, with the coverage they reach. Raise the minimum when it goes up.
+  unit:
+    build: .
+    image: stent-proto
+    command: bash unit.sh common_test sqlite_test mysql_test postgres_test mysql_server_test postgres_server_test
+    environment:
+      <<: *login
+      MYSQL_HOST: mysql
+      PGHOST: postgres
+      PGDATABASE: stent
+      PGUSER: stent
+      PGPASSWORD: stent
+      MIN_COVERAGE: 90
+    depends_on:
+      mysql: { condition: service_healthy }
+      postgres: { condition: service_healthy }
   postgres:
     image: postgres:17
     environment:

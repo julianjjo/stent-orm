@@ -24,5 +24,4 @@ diff <(sql "SELECT CONCAT_WS('|', id, name, score, IFNULL(email, 'NULL')) FROM u
 3|filtered out|1|NULL
 9007199254740993|x'); DROP TABLE users;--|7.25|NULL
 OUT
-bash unit.sh mysql_server_test
 echo "PASS"

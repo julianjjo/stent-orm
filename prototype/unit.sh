@@ -6,9 +6,15 @@
 # #[should_panic]. Instead, the tests are appended to the code they test (minus its `main`, so
 # they reach its private functions) and each one runs in its own process, because a failed
 # assert aborts.
+#
+# It also reports which lines of the code under test ran, and fails if they are less than
+# MIN_COVERAGE percent. Not counted: the tests, `demo` and `main` (check*.sh run those two).
+# Blood has no coverage tool, but the LLVM IR it leaves in build/ has line numbers, so clang can
+# add its gcov counters to it. A function's shared exit can count as its first `return` line.
 set -euo pipefail
 [ $# -gt 0 ] || set -- common_test sqlite_test mysql_test postgres_test
 failed=0
+rm -f unit_*.gcda lines.txt
 for suite in "$@"; do
     module=${suite%_test}
     module=${module%_server}
@@ -18,7 +24,7 @@ for suite in "$@"; do
         echo "FAILED $suite: some #[test] has no plain 'fn name() {' on the next line"; exit 1
     fi
     {
-        sed '/^fn main()/,$d' "$module.blood"
+        sed '/^fn demo(/,$d; /^fn main()/,$d' "$module.blood"
         cat "$suite.blood"
         echo 'fn main() -> i32 {'
         echo '    let t: &str = args_get(1);'
@@ -28,16 +34,42 @@ for suite in "$@"; do
         echo '}'
     } >"unit_$suite.blood"
     /opt/blood/blood build --no-cache "unit_$suite.blood" >build.log 2>&1 || { cat build.log; exit 1; }
+    # Blood leaves some calls without a location, and clang then drops all of them: use line 0.
+    awk '/^define/ { sp = match($0, /!dbg ![0-9]+/) ? substr($0, RSTART + 5, RLENGTH - 5) : "" }
+        sp != "" && / call / && !/!dbg/ { $0 = $0 ", !dbg !DILocation(line: 0, scope: " sp ")" }
+        { print }' "build/debug/unit_$suite.ll" >"unit_$suite.ll"
+    printf '!llvm.gcov = !{!999999}\n!999999 = !{!"%s.gcno", !"%s.gcda", !0}\n' \
+        "$PWD/unit_$suite" "$PWD/unit_$suite" >>"unit_$suite.ll"
+    clang-18 -Wno-override-module --coverage "unit_$suite.ll" "$BLOOD_RUST_RUNTIME" \
+        -Wl,-z,muldefs -lm -ldl -lpthread -pie -o "unit_$suite"
     # If a wrong assert stopped failing, every test would pass.
-    if out=$("./build/debug/unit_$suite" canary 2>&1); then echo "FAILED $suite: asserts do nothing"; exit 1; fi
+    if out=$("./unit_$suite" canary 2>&1); then echo "FAILED $suite: asserts do nothing"; exit 1; fi
     for t in $tests; do
-        if out=$("./build/debug/unit_$suite" "$t" 2>&1); then
+        if out=$("./unit_$suite" "$t" 2>&1); then
             echo "ok     $suite $t"
         else
             echo "FAILED $suite $t: $out"
             failed=$((failed + 1))
         fi
     done
+    # The code under test comes first in the file, so its line numbers are those of the module.
+    last=$(sed '/^fn demo(/,$d; /^fn main()/,$d' "$module.blood" | wc -l)
+    llvm-cov-18 gcov -t "unit_$suite.gcda" | awk -F: -v own="unit_$suite.blood" -v module="$module.blood" -v last="$last" '
+        $3 == "Source" { file = $4 == own ? module : $4; max = $4 == own ? last : 1e9 }
+        $2 + 0 > 0 && $2 + 0 <= max && $1 !~ /-$/ { print file, $2 + 0, ($1 ~ /#/ ? 0 : 1) }' >>lines.txt
 done
 [ $failed = 0 ] || { echo "$failed unit tests FAILED"; exit 1; }
+# A line counts as run if any suite ran it.
+sort -k1,1 -k2,2n lines.txt | awk -v min="${MIN_COVERAGE:-0}" '
+    { key = $1 " " $2; if (!(key in ran)) { order[++n] = key; ran[key] = 0; total[$1]++ } if ($3) ran[key] = 1 }
+    END {
+        for (i = 1; i <= n; i++) {
+            split(order[i], k, " ")
+            if (ran[order[i]]) { hit[k[1]]++; hits++ } else missed[k[1]] = missed[k[1]] " " k[2]
+        }
+        for (f in total) printf "coverage %5.1f%% %s, lines not run:%s\n", 100 * hit[f] / total[f], f, missed[f]
+        if (!n) { print "FAILED: no coverage data"; exit 1 }
+        printf "coverage %5.1f%% total, minimum %s%%\n", 100 * hits / n, min
+        if (100 * hits < min * n) { print "FAILED: coverage is below the minimum"; exit 1 }
+    }'
 echo "UNIT PASS"

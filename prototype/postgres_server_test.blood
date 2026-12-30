@@ -1,4 +1,4 @@
-// Tests of postgres.blood that need a server. check_postgres.sh runs them with unit.sh.
+// Tests of postgres.blood that need a server. Run by unit.sh in the `unit` service of compose.yml.
 // Each one works on its own temporary table, which hides the real `users`.
 
 fn code(r: Result<i32, i32>) -> i32 {
