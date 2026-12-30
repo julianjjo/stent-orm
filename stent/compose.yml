@@ -2,11 +2,11 @@
 # nothing on disk.
 name: stent-orm
 services:
-  # Not in UTC, to check that the drivers do not depend on it. Their certificate is for the names
+  # Not in UTC, and MySQL not in strict mode, to check that the drivers do not depend on it. Their certificate is for the names
   # mysql and postgres, and not for the other one that each has.
   mysql:
     extends: { file: ../prototype/compose.yml, service: mysql }
-    command: --default-time-zone=-05:00 --ssl-ca=/certs/ca.pem --ssl-cert=/certs/server.pem --ssl-key=/certs/server.key
+    command: --default-time-zone=-05:00 --sql-mode= --ssl-ca=/certs/ca.pem --ssl-cert=/certs/server.pem --ssl-key=/certs/server.key
     volumes: ["certs:/certs:ro"]
     networks: { default: { aliases: [mysql-other] } }
     depends_on: &certs
