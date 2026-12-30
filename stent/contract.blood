@@ -175,6 +175,7 @@ pub fn run(db: &mut dyn Database) {
     println_str("queries"); queries(db);
     println_str("counts"); counts(db);
     println_str("errors"); errors(db);
+    println_str("negative limits"); negative_limits(db);
     println_str("names"); names(db);
     println_str("mismatches"); mismatches(db);
     println_str("transactions"); transactions(db);
@@ -290,6 +291,28 @@ fn errors(db: &mut dyn Database) {
     let v: Vec<Item> = items(db, &all());
     assert_eq_usize(v.len(), 1);
     assert_eq_str(v[0].name.as_str(), "first");
+}
+
+// A limit that a program calculated wrong must not become "every row".
+fn negative_limits(db: &mut dyn Database) {
+    table(db);
+    add(db, &item(1, "first", 1.0));
+    add(db, &item(2, "second", 1.0));
+    let mut q: Query = all();
+    q.limit(-1);
+    let removed: Result<i64, DbError> = stent.delete(db, "items", &q);
+    expect_error(db, removed, "bad query");
+    let changed: Result<i64, DbError> = stent.update(db, &Name { name: text("x") }, &q);
+    expect_error(db, changed, "bad query");
+    let read: Result<Vec<Item>, DbError> = stent.find(db, &q);
+    expect_error(db, found(read), "bad query");
+    q.limit(-9223372036854775807);
+    let again: Result<i64, DbError> = stent.delete(db, "items", &q);
+    expect_error(db, again, "bad query");
+    let mut both: Query = all();
+    both.filter(eq("name", &text("first"))).order_by("id");
+    expect_ids(db, &both, "1 ");
+    expect_ids(db, &all(), "1 2 ");
 }
 
 fn names(db: &mut dyn Database) {
@@ -677,6 +700,7 @@ fn memory(db: &mut dyn Database) {
 bridge "C" Net {
     fn socket(family: i32, kind: i32, protocol: i32) -> i32;
     fn listen(s: i32, waiting: i32) -> i32;
+    fn usleep(micros: u32) -> i32;
     fn getsockname(s: i32, name: *mut u8, len: *mut u8) -> i32;
 }
 
@@ -723,3 +747,5 @@ pub fn time_limits(db: &mut dyn Database, slow: &str) {
     expect_failed(db.transaction(Step.Begin), "connection");
     expect_failed(db.transaction(Step.Commit), "connection");
 }
+
+pub fn sleep_ms(ms: i32) { Net.usleep((ms * 1000) as u32); }

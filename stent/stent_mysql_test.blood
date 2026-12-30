@@ -196,3 +196,42 @@ fn a_statement_that_takes_too_long_is_stopped() {
     assert(is_int(&none[0][0], 0) && is_int(&none[0][1], 50));
     db.close();
 }
+
+// ---- Nothing is lost without an error ----
+
+fn expect(r: Result<i64, DbError>, name: &str) { contract.expect_failed(r, name); }
+
+// The server of compose.yml is not in strict mode.
+#[test]
+fn a_text_that_does_not_fit_is_an_error() {
+    let mut db: Mysql = connected();
+    let mut resets: i32 = 0;
+    while resets < 2 {
+        contract.sql(&mut db as &mut dyn Database, "CREATE TEMPORARY TABLE short(code VARCHAR(4), n TINYINT)");
+        expect(db.execute("INSERT INTO short VALUES ('123456', 1)", &no_params()), "other");
+        assert(db.error.len() > 0);
+        expect(db.execute("INSERT INTO short VALUES ('1234', 1000)", &no_params()), "other");
+        assert_eq_usize(expect_rows(&mut db, "SELECT 1 FROM short", "ok").len(), 0);
+        // The pool resets each connection, and the server then forgets the mode.
+        expect(db.reset(), "ok");
+        resets = resets + 1;
+    }
+    db.close();
+}
+
+#[test]
+fn a_connection_lost_in_a_transaction_is_a_connection_error() {
+    let mut db: Mysql = connected();
+    expect(db.transaction(Step.Begin), "ok");
+    // The server closes it for being idle.
+    contract.sql(&mut db as &mut dyn Database, "SET SESSION wait_timeout = 1");
+    contract.sleep_ms(2500);
+    expect(db.execute("DO 0", &no_params()), "connection");
+    expect(db.transaction(Step.Commit), "connection");
+    expect(db.transaction(Step.Begin), "connection");
+    expect(db.transaction(Step.Rollback), "connection");
+    // Nothing is left of that transaction.
+    expect(db.connect("mysql", 3306, "stent", "stent", "stent"), "ok");
+    expect(db.transaction(Step.Begin), "ok");
+    db.close();
+}
