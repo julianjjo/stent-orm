@@ -1,26 +1,27 @@
-# Cómo se trabaja en este repo
+# How to work in this repo
 
-`main` está protegida: todo cambio entra por un pull request, sin push directo.
+`main` is protected: every change goes in through a pull request, with no direct pushes.
+Everything in the repo and its PRs is written in English.
 
-1. Crea una rama desde `main` actualizada, con un nombre corto que diga qué cambia (`sqlite-prototype`).
-
-   ```
-   git switch main && git pull && git switch -c mi-cambio
-   ```
-
-2. Sube la rama y abre el PR como borrador. Un PR, un solo tema.
+1. Create a branch from an up-to-date `main`, with a short name that says what changes (`sqlite-prototype`).
 
    ```
-   git push -u origin mi-cambio && gh pr create --draft
+   git switch main && git pull && git switch -c my-change
    ```
 
-   El título y la descripción quedan como mensaje del commit en `main`: cuenta qué cambia y cómo comprobarlo.
+2. Push the branch and open the PR as a draft. One PR, one topic.
 
-3. Cuando esté listo y la comprobación `test` pase, márcalo como listo y fusiónalo.
+   ```
+   git push -u origin my-change && gh pr create --draft
+   ```
+
+   The title and description become the commit message on `main`: say what changes and how to check it.
+
+3. When it is ready and the `test` check passes, mark it as ready and merge it.
 
    ```
    gh pr ready && gh pr merge --squash
    ```
 
-Cada PR queda como un solo commit en `main` y GitHub borra su rama al fusionar.
-No se exige aprobación, porque GitHub no deja aprobar un PR propio. Si se suma otra persona, conviene exigir una.
+Each PR becomes a single commit on `main`, and GitHub deletes its branch on merge.
+No approval is required, because GitHub does not let you approve your own PR. If someone else joins, require one.
