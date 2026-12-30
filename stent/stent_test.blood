@@ -1,0 +1,91 @@
+// Tests of stent.blood that need no database. Run by prototype/unit.sh, which appends them to it.
+// What the generated SQL does is tested in contract.blood, on each database.
+
+struct Pair { id: i64, note: Option<String> }
+impl Model for Pair {
+    fn table(&self) -> &str { "pairs" }
+    fn map(&self, f: &mut Fields) -> Pair { Pair { id: col(f, "id", &self.id), note: opt(f, "note", &self.note) } }
+}
+
+// Keeps the SQL it is given, and answers every query with the same cells.
+struct Recorder { kind: i32, sql: String, params: Vec<Value>, cells: i32, error: String }
+impl Database for Recorder {
+    fn dialect(&self) -> Dialect {
+        if self.kind == 1 { return Dialect.Sqlite; }
+        if self.kind == 2 { return Dialect.Mysql; }
+        Dialect.Postgres
+    }
+    fn message(&mut self) -> &mut String { &mut self.error }
+    fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> {
+        self.sql = text(sql);
+        self.params = Vec.new();
+        for v in params { self.params.push(copy_value(v)); }
+        Result.Ok(1)
+    }
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+        self.sql = text(sql);
+        let mut row: Vec<Value> = Vec.new();
+        if self.cells > 0 { row.push(Value.Int(7)); }
+        if self.cells > 1 { row.push(Value.Text(text("n"))); }
+        let mut rows: Vec<Vec<Value>> = Vec.new();
+        rows.push(row);
+        Result.Ok(rows)
+    }
+}
+
+fn recorder(kind: i32, cells: i32) -> Recorder {
+    Recorder { kind: kind, sql: String.new(), params: Vec.new(), cells: cells, error: String.new() }
+}
+
+fn update_sql(kind: i32, want: &str) {
+    let mut db: Recorder = recorder(kind, 0);
+    let p: Pair = Pair { id: 5, note: Option.None };
+    let mut q: Query = all();
+    q.filter(eq("id", &5)).filter(is_null("note"));
+    match update(&mut db as &mut dyn Database, &p, &q) { Result.Ok(_) => {} Result.Err(_) => panic("error") }
+    assert_eq_str(db.sql.as_str(), want);
+    // The values went beside the SQL, in the order of their placeholders.
+    assert_eq_usize(db.params.len(), 3);
+    match &db.params[1] { Value.Null => {} _ => panic("expected NULL") }
+}
+
+#[test]
+fn each_dialect_has_its_placeholders_and_quotes() {
+    update_sql(1, "UPDATE `pairs` SET `id` = ?, `note` = ? WHERE `id` = ? AND `note` IS NULL");
+    update_sql(2, "UPDATE `pairs` SET `id` = ?, `note` = ? WHERE `id` = ? AND `note` IS NULL");
+    update_sql(3, "UPDATE \"pairs\" SET \"id\" = $1, \"note\" = $2 WHERE \"id\" = $3 AND \"note\" IS NULL");
+}
+
+#[test]
+fn only_plain_names_are_accepted() {
+    assert(is_name("users"));
+    assert(is_name("_a1_B"));
+    assert(!is_name(""));
+    assert(!is_name("1a"));
+    assert(!is_name("a b"));
+    assert(!is_name("a`"));
+    assert(!is_name("a\""));
+    assert(!is_name("a.b"));
+    assert(!is_name("a\0"));
+    assert(!is_name("ñ"));
+}
+
+#[test]
+fn a_row_without_a_required_cell_is_a_mismatch() {
+    let mut full: Recorder = recorder(1, 2);
+    let r: Result<Vec<Pair>, DbError> = find(&mut full as &mut dyn Database, &all());
+    match r { Result.Ok(v) => assert_eq_i64(v[0].id, 7), Result.Err(_) => panic("error") }
+    let mut short: Recorder = recorder(1, 0);
+    let s: Result<Vec<Pair>, DbError> = find(&mut short as &mut dyn Database, &all());
+    match s {
+        Result.Ok(_) => panic("accepted"),
+        Result.Err(e) => match e { DbError.Mismatch => {} _ => panic("wrong error") },
+    }
+    assert_eq_str(short.error.as_str(), "the value does not fit the model in column id");
+}
+
+#[test]
+fn a_null_c_string_is_empty_text() {
+    let s: String = c_str(@unsafe { 0 as *const u8 });
+    assert_eq_usize(s.len(), 0);
+}

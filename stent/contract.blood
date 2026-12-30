@@ -1,0 +1,302 @@
+// What every database must do, whatever it is. Each driver's tests run all of it, so the three
+// cannot drift apart. A new driver should pass it too.
+
+mod stent;
+use stent.{Database, DbError, Value, Model, Fields, Query, text, col, opt, all, eq, ne, lt, le, gt, ge, is_null, not_null};
+
+struct Item { id: i64, name: String, score: f64, note: Option<String>, order: Option<i32> }
+impl Model for Item {
+    fn table(&self) -> &str { "items" }
+    fn map(&self, f: &mut Fields) -> Item {
+        Item {
+            id: col(f, "id", &self.id),
+            name: col(f, "name", &self.name),
+            score: col(f, "score", &self.score),
+            note: opt(f, "note", &self.note),
+            order: opt(f, "order", &self.order), // a reserved word: names must be quoted
+        }
+    }
+}
+
+// Models over the same table: some of its columns, a column with the wrong type, a column that
+// does not exist, and names that try to inject SQL.
+struct Name { name: String }
+impl Model for Name {
+    fn table(&self) -> &str { "items" }
+    fn map(&self, f: &mut Fields) -> Name { Name { name: col(f, "name", &self.name) } }
+}
+struct NoteRequired { id: i64, note: String }
+impl Model for NoteRequired {
+    fn table(&self) -> &str { "items" }
+    fn map(&self, f: &mut Fields) -> NoteRequired { NoteRequired { id: col(f, "id", &self.id), note: col(f, "note", &self.note) } }
+}
+struct WrongType { name: i64 }
+impl Model for WrongType {
+    fn table(&self) -> &str { "items" }
+    fn map(&self, f: &mut Fields) -> WrongType { WrongType { name: col(f, "name", &self.name) } }
+}
+struct SmallId { id: i32 }
+impl Model for SmallId {
+    fn table(&self) -> &str { "items" }
+    fn map(&self, f: &mut Fields) -> SmallId { SmallId { id: col(f, "id", &self.id) } }
+}
+struct Missing { nope: Option<i64> }
+impl Model for Missing {
+    fn table(&self) -> &str { "items" }
+    fn map(&self, f: &mut Fields) -> Missing { Missing { nope: opt(f, "nope", &self.nope) } }
+}
+struct EvilColumn { id: i64 }
+impl Model for EvilColumn {
+    fn table(&self) -> &str { "items" }
+    fn map(&self, f: &mut Fields) -> EvilColumn { EvilColumn { id: col(f, "id` = 1; --", &self.id) } }
+}
+struct EvilTable { id: i64 }
+impl Model for EvilTable {
+    fn table(&self) -> &str { "items\"; DROP TABLE items; --" }
+    fn map(&self, f: &mut Fields) -> EvilTable { EvilTable { id: col(f, "id", &self.id) } }
+}
+
+pub fn error_name(e: DbError) -> &str {
+    match e {
+        DbError.Other => "other",
+        DbError.Duplicate => "duplicate",
+        DbError.Constraint => "constraint",
+        DbError.Conflict => "conflict",
+        DbError.Connection => "connection",
+        DbError.Mismatch => "mismatch",
+        DbError.BadQuery => "bad query",
+    }
+}
+
+fn no_params() -> Vec<Value> { Vec.new() }
+
+// The count, which must not be an error.
+fn count(db: &mut dyn Database, r: Result<i64, DbError>) -> i64 {
+    match r {
+        Result.Ok(n) => n,
+        Result.Err(e) => {
+            print_str(error_name(e));
+            print_str(": ");
+            println_str(db.message().as_str());
+            panic("unexpected error")
+        }
+    }
+}
+
+fn expect_error(db: &mut dyn Database, r: Result<i64, DbError>, name: &str) {
+    match r {
+        Result.Ok(_) => panic("expected an error"),
+        Result.Err(e) => assert_eq_str(error_name(e), name),
+    }
+    assert(db.message().len() > 0);
+}
+
+// Changes the rows of a find into their number, to use the two functions above.
+fn found<M: Model>(r: Result<Vec<M>, DbError>) -> Result<i64, DbError> {
+    match r {
+        Result.Ok(v) => Result.Ok(v.len() as i64),
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+pub fn sql(db: &mut dyn Database, s: &str) -> i64 {
+    let r: Result<i64, DbError> = db.execute(s, &no_params());
+    count(db, r)
+}
+
+fn items(db: &mut dyn Database, q: &Query) -> Vec<Item> {
+    let r: Result<Vec<Item>, DbError> = stent.find(db, q);
+    match r {
+        Result.Ok(v) => v,
+        Result.Err(e) => { println_str(error_name(e)); println_str(db.message().as_str()); panic("find failed") }
+    }
+}
+
+fn item(id: i64, name: &str, score: f64) -> Item {
+    Item { id: id, name: text(name), score: score, note: Option.None, order: Option.None }
+}
+
+fn add(db: &mut dyn Database, i: &Item) {
+    let r: Result<i64, DbError> = stent.insert(db, i);
+    assert_eq_i64(count(db, r), 1);
+}
+
+fn ids(db: &mut dyn Database, q: &Query) -> String {
+    let mut out: String = String.new();
+    for i in &items(db, q) {
+        out.push_str(i64_to_string(i.id));
+        out.push(' ');
+    }
+    out
+}
+
+fn expect_ids(db: &mut dyn Database, q: &Query, want: &str) {
+    let got: String = ids(db, q);
+    assert_eq_str(got.as_str(), want);
+}
+
+pub fn run(db: &mut dyn Database) {
+    println_str("values"); values(db);
+    println_str("queries"); queries(db);
+    println_str("counts"); counts(db);
+    println_str("errors"); errors(db);
+    println_str("names"); names(db);
+    println_str("mismatches"); mismatches(db);
+}
+
+fn table(db: &mut dyn Database) {
+    sql(db, "DROP TABLE IF EXISTS items");
+    // TEMPORARY: never touches a real table, and other test runs do not see it.
+    let mut create: String = text("CREATE TEMPORARY TABLE items(id BIGINT PRIMARY KEY, name VARCHAR(100) NOT NULL, score DOUBLE PRECISION, note VARCHAR(100), ");
+    create.push_str(match db.dialect() { stent.Dialect.Mysql => "`order` INTEGER)", _ => "\"order\" INTEGER)" });
+    sql(db, create.as_str());
+}
+
+fn values(db: &mut dyn Database) {
+    table(db);
+    let max: i64 = 9223372036854775807;
+    let min: i64 = -9223372036854775807 - 1;
+    add(db, &item(max, "x'); DROP TABLE items;--", 0.1));
+    add(db, &item(min, "ñ🩸'\"\\`$1 ?", -1234567.890625));
+    add(db, &Item { id: 0, name: text(""), score: 1.5, note: Option.Some(text("")), order: Option.Some(-7) });
+    let mut q: Query = all();
+    q.order_by("id");
+    let v: Vec<Item> = items(db, &q);
+    assert_eq_usize(v.len(), 3);
+    assert_eq_i64(v[0].id, min);
+    assert_eq_str(v[0].name.as_str(), "ñ🩸'\"\\`$1 ?");
+    assert(v[0].score == -1234567.890625);
+    // NULL and empty text are different.
+    match &v[0].note { Option.Some(_) => panic("NULL came back as text"), Option.None => {} }
+    match &v[1].note { Option.Some(s) => assert_eq_usize(s.len(), 0), Option.None => panic("text came back as NULL") }
+    match v[1].order { Option.Some(n) => assert_eq_int(n, -7), Option.None => panic("number came back as NULL") }
+    assert_eq_usize(v[1].name.len(), 0);
+    assert_eq_i64(v[2].id, max);
+    assert_eq_str(v[2].name.as_str(), "x'); DROP TABLE items;--");
+    assert(v[2].score == 0.1);
+}
+
+fn queries(db: &mut dyn Database) {
+    table(db);
+    expect_ids(db, &all(), "");
+    add(db, &Item { id: 3, name: text("c"), score: 1.0, note: Option.Some(text("n")), order: Option.None });
+    add(db, &item(1, "a", 2.0));
+    add(db, &item(2, "b", 2.0));
+    let mut q: Query = all();
+    q.order_by_desc("score").order_by("id");
+    expect_ids(db, &q, "1 2 3 ");
+    q.limit(1);
+    expect_ids(db, &q, "1 ");
+    q.limit(0);
+    expect_ids(db, &q, "");
+    let two: i64 = 2;
+    let mut a: Query = all(); a.filter(eq("id", &two)); expect_ids(db, &a, "2 ");
+    let mut b: Query = all(); b.filter(ne("id", &two)).order_by("id"); expect_ids(db, &b, "1 3 ");
+    let mut c: Query = all(); c.filter(lt("id", &two)); expect_ids(db, &c, "1 ");
+    let mut d: Query = all(); d.filter(le("id", &two)).order_by("id"); expect_ids(db, &d, "1 2 ");
+    let mut e: Query = all(); e.filter(gt("id", &two)); expect_ids(db, &e, "3 ");
+    let mut f: Query = all(); f.filter(ge("id", &two)).filter(eq("name", &text("c"))); expect_ids(db, &f, "3 ");
+    let mut g: Query = all(); g.filter(is_null("note")).filter(eq("score", &2.0)).order_by("id"); expect_ids(db, &g, "1 2 ");
+    let mut h: Query = all(); h.filter(not_null("note")); expect_ids(db, &h, "3 ");
+    // Part of the columns.
+    let r: Result<Vec<Name>, DbError> = stent.find(db, &a);
+    match r { Result.Ok(v) => { assert_eq_usize(v.len(), 1); assert_eq_str(v[0].name.as_str(), "b"); } Result.Err(_) => panic("DTO") }
+}
+
+fn counts(db: &mut dyn Database) {
+    table(db);
+    add(db, &item(1, "a", 1.0));
+    add(db, &item(2, "a", 1.0));
+    add(db, &item(3, "b", 1.0));
+    // Not the count of the insert before it.
+    let nothing_counted: i64 = sql(db, "DROP TABLE IF EXISTS no_such_table");
+    assert_eq_i64(nothing_counted, 0);
+    let mut a: Query = all();
+    a.filter(eq("name", &text("a")));
+    let same: Name = Name { name: text("a") };
+    // Rows that already had the value count too.
+    let r1: Result<i64, DbError> = stent.update(db, &same, &a);
+    assert_eq_i64(count(db, r1), 2);
+    let z: Name = Name { name: text("z") };
+    let r2: Result<i64, DbError> = stent.update(db, &z, &a);
+    assert_eq_i64(count(db, r2), 2);
+    // Nothing has that name any more: this is how a one-time code is used only once.
+    let r3: Result<i64, DbError> = stent.update(db, &z, &a);
+    assert_eq_i64(count(db, r3), 0);
+    let mut b: Query = all();
+    b.filter(eq("name", &text("z")));
+    let r4: Result<i64, DbError> = stent.delete(db, "items", &b);
+    assert_eq_i64(count(db, r4), 2);
+    expect_ids(db, &all(), "3 ");
+    let r5: Result<i64, DbError> = stent.delete(db, "items", &all());
+    assert_eq_i64(count(db, r5), 1);
+}
+
+fn errors(db: &mut dyn Database) {
+    table(db);
+    add(db, &item(1, "first", 1.0));
+    let r1: Result<i64, DbError> = stent.insert(db, &item(1, "second", 1.0));
+    expect_error(db, r1, "duplicate");
+    let r2: Result<i64, DbError> = db.execute("INSERT INTO items(id, name) VALUES (5, NULL)", &no_params());
+    expect_error(db, r2, "constraint");
+    let r3: Result<i64, DbError> = db.execute("SELEC 1", &no_params());
+    expect_error(db, r3, "other");
+    let r4: Result<i64, DbError> = db.execute("DELETE FROM items; DELETE FROM items", &no_params());
+    expect_error(db, r4, "other");
+    // A forgotten parameter, which SQLite would read as NULL and MySQL out of bounds.
+    let r5: Result<i64, DbError> = db.execute(match db.dialect() { stent.Dialect.Postgres => "DELETE FROM items WHERE id = $1", _ => "DELETE FROM items WHERE id = ?" }, &no_params());
+    expect_error(db, r5, "other");
+    let r6: Result<Vec<Vec<Value>>, DbError> = db.query("SELEC 1", &no_params());
+    match r6 { Result.Ok(_) => panic("bad SQL accepted"), Result.Err(e) => assert_eq_str(error_name(e), "other") }
+    // The connection still works and the first row is intact.
+    let v: Vec<Item> = items(db, &all());
+    assert_eq_usize(v.len(), 1);
+    assert_eq_str(v[0].name.as_str(), "first");
+}
+
+fn names(db: &mut dyn Database) {
+    table(db);
+    add(db, &item(1, "a", 1.0));
+    let bad_column: EvilColumn = EvilColumn { id: 9 };
+    let r1: Result<i64, DbError> = stent.insert(db, &bad_column);
+    expect_error(db, r1, "bad query");
+    assert_eq_str(db.message().as_str(), "invalid name: id` = 1; --");
+    let r2: Result<i64, DbError> = stent.update(db, &bad_column, &all());
+    expect_error(db, r2, "bad query");
+    let r3: Result<Vec<EvilTable>, DbError> = stent.find(db, &all());
+    expect_error(db, found(r3), "bad query");
+    let mut q: Query = all();
+    q.filter(eq("1=1 OR id", &1));
+    let r4: Result<i64, DbError> = stent.delete(db, "items", &q);
+    expect_error(db, r4, "bad query");
+    let mut o: Query = all();
+    o.order_by("id; DROP TABLE items");
+    let r5: Result<Vec<Item>, DbError> = stent.find(db, &o);
+    expect_error(db, found(r5), "bad query");
+    let r6: Result<i64, DbError> = stent.delete(db, "", &all());
+    expect_error(db, r6, "bad query");
+    // Ignoring the limit would delete or change every row.
+    let mut one: Query = all();
+    one.limit(1);
+    let r7: Result<i64, DbError> = stent.delete(db, "items", &one);
+    expect_error(db, r7, "bad query");
+    let x: Name = Name { name: text("x") };
+    let r8: Result<i64, DbError> = stent.update(db, &x, &one);
+    expect_error(db, r8, "bad query");
+    // A misspelled column is an error, also in SQLite, which would take "nope" as text.
+    let r9: Result<Vec<Missing>, DbError> = stent.find(db, &all());
+    expect_error(db, found(r9), "other");
+    expect_ids(db, &all(), "1 ");
+}
+
+fn mismatches(db: &mut dyn Database) {
+    table(db);
+    add(db, &item(5000000000, "a", 1.0));
+    let r1: Result<Vec<NoteRequired>, DbError> = stent.find(db, &all());
+    expect_error(db, found(r1), "mismatch");
+    assert_eq_str(db.message().as_str(), "the value does not fit the model in column note");
+    let r2: Result<Vec<WrongType>, DbError> = stent.find(db, &all());
+    expect_error(db, found(r2), "mismatch");
+    let r3: Result<Vec<SmallId>, DbError> = stent.find(db, &all());
+    expect_error(db, found(r3), "mismatch");
+}

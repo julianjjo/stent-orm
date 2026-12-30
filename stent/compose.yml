@@ -1,0 +1,22 @@
+# Tests the ORM against throwaway servers. Nothing is published to the host or kept on disk.
+name: stent-orm
+services:
+  mysql:
+    extends: { file: ../prototype/compose.yml, service: mysql }
+  postgres:
+    extends: { file: ../prototype/compose.yml, service: postgres }
+  test:
+    build: ../prototype
+    image: stent-orm-test
+    command: bash /repo/stent/test.sh
+    volumes: ["..:/repo:ro"]
+    environment:
+      PGHOST: postgres
+      PGDATABASE: stent
+      PGUSER: stent
+      PGPASSWORD: stent
+      MIN_COVERAGE: 90
+      SKIP_COVERAGE: contract.blood
+    depends_on:
+      mysql: { condition: service_healthy }
+      postgres: { condition: service_healthy }

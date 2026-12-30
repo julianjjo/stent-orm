@@ -8,8 +8,9 @@
 Several unrelated languages are called Blood. This project is for `jkindrix/blood`, a research
 systems language with algebraic effects and generational memory safety.
 
-> **There is no ORM to install yet.** The repository holds a working prototype that proves Blood
-> can talk to SQLite, MySQL and PostgreSQL. The ORM will be built on what it taught us.
+> **Early work.** The ORM in [`stent/`](stent) can insert, find, update and delete your own models
+> on the three databases, and its API can still change. [`prototype/`](prototype) is the experiment
+> it was built on.
 
 ## Status
 
@@ -18,11 +19,24 @@ systems language with algebraic effects and generational memory safety.
 | Create a table, insert and query from Blood, on SQLite, MySQL and PostgreSQL | Works, in the prototype |
 | Bound parameters, so values never become part of the SQL text | Works, in the prototype |
 | 64-bit integers, floats, UTF-8 text and optional (`NULL`) columns | Works, in the prototype |
-| Defining your own models | Planned. The prototype has one fixed `User` model |
-| One API for the three databases | Planned. Each program has its own functions and handwritten SQL |
-| A package you can import | Planned |
+| Defining your own models and DTOs | Works, in the ORM |
+| One API and the same errors for the three databases | Works, in the ORM |
+| Transactions; dates, decimals, booleans and binary columns | Planned |
+| Connection pool, required TLS, migrations and relations | Planned |
+| A package you can import | Not possible yet: Blood has no packages, so you copy the files |
 
-The API has not been designed, so there is no example of it here.
+## The ORM
+
+```blood
+pub fn names_with_score(db: &mut dyn Database, min: f64) -> Result<Vec<UserName>, DbError> {
+    let mut q: Query = all();
+    q.filter(ge("score", &min)).order_by("name").limit(10);
+    stent.find(db, &q)
+}
+```
+
+`UserName` is a struct of the application, and the same function runs on the three databases. See
+[how to define models and use them](stent/README.md) and the [example](example).
 
 ## Try the prototype
 
@@ -66,10 +80,10 @@ docker compose -f prototype/compose.yml run --build --rm check-postgres
 docker compose -f prototype/compose.yml down
 ```
 
-## What the code looks like
+## What the prototype's code looks like
 
 From [`prototype/sqlite.blood`](prototype/sqlite.blood), where `insert` and `select_min_score` are
-written by hand for `User`. Writing them for you is the ORM's job:
+written by hand for `User`. The ORM does that part for you:
 
 ```blood
 let u1: User = User { id: 1, name: text("Ana Muñoz 🩸"), score: 9.5, email: Option.Some(text("ana@example.com")) };

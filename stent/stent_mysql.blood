@@ -1,0 +1,311 @@
+// MySQL, through direct FFI calls to libmysqlclient and its prepared statements.
+// Values travel in MYSQL_BIND structs, written here by offset. mysql_layout.c makes the build
+// fail if the installed header disagrees.
+
+mod stent;
+use stent.{Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release};
+
+bridge "C" My {
+    fn mysql_init(db: *mut u8) -> *mut u8;
+    fn mysql_real_connect(db: *mut u8, host: *const u8, user: *const u8, pass: *const u8,
+        name: *const u8, port: u32, socket: *const u8, flags: u64) -> *mut u8;
+    fn mysql_set_character_set(db: *mut u8, name: *const u8) -> i32;
+    fn mysql_close(db: *mut u8);
+    fn mysql_errno(db: *mut u8) -> u32;
+    fn mysql_error(db: *mut u8) -> *const u8;
+    fn mysql_stmt_init(db: *mut u8) -> *mut u8;
+    fn mysql_stmt_prepare(st: *mut u8, sql: *const u8, n: u64) -> i32;
+    fn mysql_stmt_param_count(st: *mut u8) -> u64;
+    fn mysql_stmt_field_count(st: *mut u8) -> u32;
+    fn mysql_stmt_bind_param(st: *mut u8, binds: *mut u8) -> u8;
+    fn mysql_stmt_bind_result(st: *mut u8, binds: *mut u8) -> u8;
+    fn mysql_stmt_execute(st: *mut u8) -> i32;
+    fn mysql_stmt_affected_rows(st: *mut u8) -> u64;
+    fn mysql_stmt_result_metadata(st: *mut u8) -> *mut u8;
+    fn mysql_fetch_field_direct(res: *mut u8, i: u32) -> *mut u8;
+    fn mysql_free_result(res: *mut u8);
+    fn mysql_stmt_fetch(st: *mut u8) -> i32;
+    fn mysql_stmt_fetch_column(st: *mut u8, bind: *mut u8, i: u32, offset: u64) -> i32;
+    fn mysql_stmt_errno(st: *mut u8) -> u32;
+    fn mysql_stmt_error(st: *mut u8) -> *const u8;
+    fn mysql_stmt_close(st: *mut u8) -> u8;
+}
+
+const MYSQL_NO_DATA: i32 = 100;
+const MYSQL_DATA_TRUNCATED: i32 = 101;
+// Count the rows an UPDATE found, like the other databases, and not only those whose values
+// were different.
+const CLIENT_FOUND_ROWS: u64 = 2;
+
+const TYPE_DOUBLE: i32 = 5;
+const TYPE_NULL: i32 = 6;
+const TYPE_LONGLONG: i32 = 8;
+const TYPE_STRING: i32 = 254;
+const BINARY_CHARSET: i32 = 63;
+
+// MYSQL_BIND and MYSQL_FIELD on x86-64. Keep in step with mysql_layout.c.
+const BIND_SIZE: u64 = 112;
+const BIND_LENGTH: u64 = 0;
+const BIND_IS_NULL: u64 = 8;
+const BIND_BUFFER: u64 = 16;
+const BIND_ERROR: u64 = 24;
+const BIND_BUFFER_LENGTH: u64 = 64;
+const BIND_BUFFER_TYPE: u64 = 96;
+const FIELD_CHARSET: u64 = 108;
+const FIELD_TYPE: u64 = 112;
+
+// After the n MYSQL_BINDs comes one cell per bind: 8-byte value, 8-byte length,
+// is_null byte, error byte, padding.
+const CELL_SIZE: u64 = 24;
+
+pub struct Mysql {
+    db: *mut u8,
+    error: String,
+}
+
+pub fn new() -> Mysql { Mysql { db: as_ptr(0), error: String.new() } }
+
+struct Binds { addr: u64, n: u64 }
+
+fn binds_new(n: u64) -> Binds { Binds { addr: alloc(n * (BIND_SIZE + CELL_SIZE)), n: n } }
+fn bind_at(b: &Binds, i: u64) -> u64 { b.addr + i * BIND_SIZE }
+fn cell_at(b: &Binds, i: u64) -> u64 { b.addr + b.n * BIND_SIZE + i * CELL_SIZE }
+
+fn set_bind(b: &Binds, i: u64, kind: i32, buffer: u64, len: u64) {
+    let bind: u64 = bind_at(b, i);
+    ptr_write_i32(bind + BIND_BUFFER_TYPE, kind);
+    ptr_write_u64(bind + BIND_BUFFER, buffer);
+    ptr_write_u64(bind + BIND_BUFFER_LENGTH, len);
+}
+
+// Text is not copied: v must outlive the execute.
+fn bind_value(b: &Binds, i: u64, v: &Value) {
+    let cell: u64 = cell_at(b, i);
+    match v {
+        Value.Null => set_bind(b, i, TYPE_NULL, 0, 0),
+        Value.Int(n) => { ptr_write_i64(cell, n); set_bind(b, i, TYPE_LONGLONG, cell, 8); }
+        Value.Float(x) => { ptr_write_f64(cell, x); set_bind(b, i, TYPE_DOUBLE, cell, 8); }
+        Value.Text(s) => set_bind(b, i, TYPE_STRING, addr_of(str_ptr(s.as_str())), s.len() as u64),
+    }
+}
+
+// Result column. Text gets no buffer: fetch reports its length and read_text asks for it.
+fn bind_column(b: &Binds, i: u64, kind: i32) {
+    let cell: u64 = cell_at(b, i);
+    let size: u64 = if kind == TYPE_STRING { 0 } else { 8 };
+    set_bind(b, i, kind, cell, size);
+    ptr_write_u64(bind_at(b, i) + BIND_LENGTH, cell + 8);
+    ptr_write_u64(bind_at(b, i) + BIND_IS_NULL, cell + 16);
+    ptr_write_u64(bind_at(b, i) + BIND_ERROR, cell + 17);
+}
+
+// The type to read a column as, or 0 if it is not supported.
+fn read_as(column: i32, charset: i32) -> i32 {
+    // TINY, SHORT, LONG, LONGLONG, INT24, YEAR
+    if column == 1 || column == 2 || column == 3 || column == 8 || column == 9 || column == 13 { return TYPE_LONGLONG; }
+    if column == 4 || column == 5 { return TYPE_DOUBLE; } // FLOAT, DOUBLE
+    // BLOB (also TEXT), VAR_STRING, STRING
+    if (column >= 252 && column <= 254) && charset != BINARY_CHARSET { return TYPE_STRING; }
+    0
+}
+
+fn common_error(code: i32) -> DbError {
+    if code == 1062 || code == 1586 { return DbError.Duplicate; }
+    // Not null, foreign keys, CHECK.
+    if code == 1048 || code == 1216 || code == 1217 || code == 1451 || code == 1452 || code == 3819 { return DbError.Constraint; }
+    if code == 1205 || code == 1213 { return DbError.Conflict; } // lock wait timeout, deadlock
+    // Client errors about the connection, access denied, too many connections, shutdown.
+    if (code >= 2002 && code <= 2006) || code == 2013 || code == 2055 { return DbError.Connection; }
+    if code == 1040 || code == 1044 || code == 1045 || code == 1049 || code == 1053 { return DbError.Connection; }
+    DbError.Other
+}
+
+fn is_zero(p: *mut u8) -> bool { addr_of(@unsafe { p as *const u8 }) == 0 }
+
+impl Mysql {
+    pub fn connect(&mut self, host: &str, port: i32, user: &str, password: &str, database: &str) -> Result<i64, DbError> {
+        self.close();
+        let h: String = c_text(host);
+        let u: String = c_text(user);
+        let p: String = c_text(password);
+        let d: String = c_text(database);
+        let utf8: String = c_text("utf8mb4");
+        self.db = My.mysql_init(as_ptr(0));
+        if is_zero(self.db) { return Result.Err(self.refuse(DbError.Other, "out of memory")); }
+        let ok: *mut u8 = My.mysql_real_connect(self.db, str_ptr(h.as_str()), str_ptr(u.as_str()),
+            str_ptr(p.as_str()), str_ptr(d.as_str()), port as u32, @unsafe { 0 as *const u8 }, CLIENT_FOUND_ROWS);
+        if !is_zero(ok) {
+            if My.mysql_set_character_set(self.db, str_ptr(utf8.as_str())) == 0 { return Result.Ok(0); }
+        }
+        self.error = c_str(My.mysql_error(self.db));
+        let e: DbError = common_error(My.mysql_errno(self.db) as i32);
+        self.close();
+        Result.Err(e)
+    }
+
+    pub fn close(&mut self) {
+        if !is_zero(self.db) { My.mysql_close(self.db); }
+        self.db = as_ptr(0);
+    }
+
+    fn refuse(&mut self, e: DbError, msg: &str) -> DbError {
+        self.error = text(msg);
+        e
+    }
+
+    // Saves the statement's error and closes it, which would clear the error in the client.
+    fn failed(&mut self, st: *mut u8) -> DbError {
+        self.error = c_str(My.mysql_stmt_error(st));
+        let e: DbError = common_error(My.mysql_stmt_errno(st) as i32);
+        My.mysql_stmt_close(st);
+        e
+    }
+
+    // Prepares and executes. On Ok the caller closes the statement.
+    fn start(&mut self, sql: &str, params: &Vec<Value>) -> Result<*mut u8, DbError> {
+        if is_zero(self.db) { return Result.Err(self.refuse(DbError.Connection, "not connected")); }
+        let st: *mut u8 = My.mysql_stmt_init(self.db);
+        if is_zero(st) { return Result.Err(self.refuse(DbError.Other, "out of memory")); }
+        if My.mysql_stmt_prepare(st, str_ptr(sql), sql.len() as u64) != 0 {
+            return Result.Err(self.failed(st));
+        }
+        // The client reads one bind per `?`, so a short array would be read out of bounds.
+        if My.mysql_stmt_param_count(st) != params.len() as u64 {
+            My.mysql_stmt_close(st);
+            return Result.Err(self.refuse(DbError.Other, "wrong number of parameters"));
+        }
+        let b: Binds = binds_new(params.len() as u64);
+        if b.addr == 0 {
+            My.mysql_stmt_close(st);
+            return Result.Err(self.refuse(DbError.Other, "out of memory"));
+        }
+        let mut i: u64 = 0;
+        for v in params {
+            bind_value(&b, i, v);
+            i = i + 1;
+        }
+        let mut rc: i32 = 0;
+        if b.n > 0 { rc = My.mysql_stmt_bind_param(st, as_ptr(b.addr)) as i32; }
+        if rc == 0 { rc = My.mysql_stmt_execute(st); }
+        release(b.addr);
+        if rc != 0 { return Result.Err(self.failed(st)); }
+        Result.Ok(st)
+    }
+
+    // Reads every row of a statement whose columns are bound to b. Closes st if it fails.
+    fn read_rows(&mut self, st: *mut u8, b: &Binds) -> Result<Vec<Vec<Value>>, DbError> {
+        let mut out: Vec<Vec<Value>> = Vec.new();
+        if My.mysql_stmt_bind_result(st, as_ptr(b.addr)) != 0 { return Result.Err(self.failed(st)); }
+        let mut rc: i32 = My.mysql_stmt_fetch(st);
+        while rc == 0 || rc == MYSQL_DATA_TRUNCATED {
+            let mut row: Vec<Value> = Vec.new();
+            let mut i: u64 = 0;
+            while i < b.n {
+                let cell: u64 = cell_at(b, i);
+                let kind: i32 = ptr_read_i32(bind_at(b, i) + BIND_BUFFER_TYPE);
+                if ptr_read_u8(cell + 16) != 0 { row.push(Value.Null); }
+                else if kind == TYPE_STRING {
+                    let mut s: String = String.new();
+                    if !read_text(st, i, ptr_read_u64(cell + 8), &mut s) {
+                        My.mysql_stmt_close(st);
+                        return Result.Err(self.refuse(DbError.Other, "could not read a text column"));
+                    }
+                    row.push(Value.Text(s));
+                }
+                // Text is always "truncated" here; a number that does not fit is a real loss.
+                else if ptr_read_u8(cell + 17) != 0 {
+                    My.mysql_stmt_close(st);
+                    return Result.Err(self.refuse(DbError.Mismatch, "a number does not fit in 64 bits"));
+                }
+                else if kind == TYPE_DOUBLE { row.push(Value.Float(ptr_read_f64(cell))); }
+                else { row.push(Value.Int(ptr_read_i64(cell))); }
+                i = i + 1;
+            }
+            out.push(row);
+            rc = My.mysql_stmt_fetch(st);
+        }
+        if rc != MYSQL_NO_DATA { return Result.Err(self.failed(st)); }
+        Result.Ok(out)
+    }
+}
+
+// Copies text column i of the current row, of n bytes, to s.
+fn read_text(st: *mut u8, i: u64, n: u64, s: &mut String) -> bool {
+    if n == 0 { return true; }
+    let buf: u64 = alloc(n);
+    let one: Binds = binds_new(1);
+    let mut ok: bool = false;
+    if buf != 0 && one.addr != 0 {
+        set_bind(&one, 0, TYPE_STRING, buf, n);
+        ok = My.mysql_stmt_fetch_column(st, as_ptr(one.addr), i as u32, 0) == 0;
+        let p: *mut u8 = as_ptr(buf);
+        if ok { *s = copy_str(@unsafe { p as *const u8 }, n as usize); }
+    }
+    release(one.addr);
+    release(buf);
+    ok
+}
+
+// Binds the result columns of st to b by their type. False if one is not supported.
+fn bind_columns(st: *mut u8, b: &Binds) -> bool {
+    let meta: *mut u8 = My.mysql_stmt_result_metadata(st);
+    if is_zero(meta) { return b.n == 0; }
+    let mut ok: bool = true;
+    let mut i: u64 = 0;
+    while i < b.n {
+        let p: *mut u8 = My.mysql_fetch_field_direct(meta, i as u32);
+        let field: u64 = addr_of(@unsafe { p as *const u8 });
+        let kind: i32 = read_as(ptr_read_i32(field + FIELD_TYPE), ptr_read_i32(field + FIELD_CHARSET));
+        if kind == 0 { ok = false; }
+        bind_column(b, i, kind);
+        i = i + 1;
+    }
+    My.mysql_free_result(meta);
+    ok
+}
+
+impl Database for Mysql {
+    fn dialect(&self) -> Dialect { Dialect.Mysql }
+    fn message(&mut self) -> &mut String { &mut self.error }
+
+    fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> {
+        let st: *mut u8 = match self.start(sql, params) {
+            Result.Ok(s) => s,
+            Result.Err(e) => { return Result.Err(e); }
+        };
+        // A statement with rows counts them as -1 until they are read.
+        let mut n: i64 = My.mysql_stmt_affected_rows(st) as i64;
+        if n < 0 { n = 0; }
+        My.mysql_stmt_close(st);
+        Result.Ok(n)
+    }
+
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+        let st: *mut u8 = match self.start(sql, params) {
+            Result.Ok(s) => s,
+            Result.Err(e) => { return Result.Err(e); }
+        };
+        let b: Binds = binds_new(My.mysql_stmt_field_count(st) as u64);
+        if b.addr == 0 {
+            My.mysql_stmt_close(st);
+            return Result.Err(self.refuse(DbError.Other, "out of memory"));
+        }
+        if !bind_columns(st, &b) {
+            release(b.addr);
+            My.mysql_stmt_close(st);
+            return Result.Err(self.refuse(DbError.Mismatch, "a column has a type that is not supported yet"));
+        }
+        if b.n == 0 {
+            release(b.addr);
+            My.mysql_stmt_close(st);
+            let none: Vec<Vec<Value>> = Vec.new();
+            return Result.Ok(none);
+        }
+        let r: Result<Vec<Vec<Value>>, DbError> = self.read_rows(st, &b);
+        release(b.addr);
+        match r {
+            Result.Ok(rows) => { My.mysql_stmt_close(st); Result.Ok(rows) }
+            Result.Err(e) => Result.Err(e),
+        }
+    }
+}

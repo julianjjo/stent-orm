@@ -11,10 +11,16 @@
 # MIN_COVERAGE percent. Not counted: the tests, `demo` and `main` (check*.sh run those two).
 # Blood has no coverage tool, but the LLVM IR it leaves in build/ has line numbers, so clang can
 # add its gcov counters to it. A function's shared exit can count as its first `return` line.
+# Generic functions are not counted either: Blood gives line numbers only to the generic version,
+# which never runs, and not to the copies made for each type. SKIP_COVERAGE names files of test code.
 set -euo pipefail
 [ $# -gt 0 ] || set -- common_test sqlite_test mysql_test postgres_test
 failed=0
 rm -f unit_*.gcda lines.txt
+# The lines of every generic function, as "file line".
+awk '!inside && /^ *(pub )?fn [a-z0-9_]+</ { inside = 1; match($0, /^ */); end = "^" substr($0, 1, RLENGTH) "}"; if (/}$/) end = "" }
+    inside { print FILENAME, FNR; if ($0 ~ end) inside = 0 }' ./*.blood | sed 's#^\./##' >generic.txt
+for f in ${SKIP_COVERAGE:-}; do awk -v f="$f" '{ print f, FNR }' "$f"; done >>generic.txt
 for suite in "$@"; do
     module=${suite%_test}
     module=${module%_server}
@@ -60,7 +66,7 @@ for suite in "$@"; do
 done
 [ $failed = 0 ] || { echo "$failed unit tests FAILED"; exit 1; }
 # A line counts as run if any suite ran it.
-sort -k1,1 -k2,2n lines.txt | awk -v min="${MIN_COVERAGE:-0}" '
+awk 'FILENAME == "generic.txt" { skip[$1 " " $2]; next } !(($1 " " $2) in skip)' generic.txt lines.txt | sort -k1,1 -k2,2n | awk -v min="${MIN_COVERAGE:-0}" '
     { key = $1 " " $2; if (!(key in ran)) { order[++n] = key; ran[key] = 0; total[$1]++ } if ($3) ran[key] = 1 }
     END {
         for (i = 1; i <= n; i++) {

@@ -1,0 +1,484 @@
+// The ORM. It knows nothing about any particular model or database: a model is any struct that
+// implements Model, and a database is anything that implements Database.
+
+bridge "C" Libc {
+    fn calloc(n: usize, size: usize) -> *mut u8;
+    fn free(p: *mut u8);
+    fn strlen(s: *const u8) -> usize;
+}
+
+// What a column can hold on its way to or from a database.
+pub enum Value {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+// The same error whatever the database. Database.message() has the details.
+// No variant carries text because Blood reads an Err with the size of the Ok: for the same
+// reason, never use Result<(), DbError>, whose Err always comes back as the first variant.
+pub enum DbError {
+    Other,
+    Duplicate,   // a unique or primary key already has that value
+    Constraint,  // any other constraint: NOT NULL, foreign key, CHECK
+    Conflict,    // another transaction got in the way; trying again can work
+    Connection,
+    Mismatch,    // a column does not hold what the model says
+    BadQuery,    // the ORM refused to build the SQL, such as for an invalid name
+}
+
+// How a database writes placeholders and quotes names.
+pub enum Dialect { Sqlite, Mysql, Postgres }
+
+// The only thing application code and frameworks need to know about a database.
+// Implement it to plug in a pool, a logger, or a fake for tests.
+pub trait Database {
+    fn dialect(&self) -> Dialect;
+    // Runs one statement and returns how many rows it inserted, matched or deleted.
+    fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError>;
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError>;
+    // The text of the last error. The ORM writes its own errors here too.
+    fn message(&mut self) -> &mut String;
+}
+
+// ---- Models ----
+
+// A struct that maps to a table, or to some of its columns. See README.md for an example.
+pub trait Model {
+    fn table(&self) -> &str;
+    // Builds a copy of self passing every field through f, and does nothing else: when rows are
+    // read there is no self yet, so taking &self.field is fine but reading its value crashes.
+    fn map(&self, f: &mut Fields) -> Self;
+}
+
+// A Blood type that fits in a column. Implement it to store your own types.
+pub trait Column {
+    fn save(&self) -> Value;
+    // self is not a real value here: it only says which type to build. Sets ok to false if the
+    // value is not of this type.
+    fn load(&self, v: &Value, ok: &mut bool) -> Self;
+}
+
+impl Column for i64 {
+    fn save(&self) -> Value { Value.Int(*self) }
+    fn load(&self, v: &Value, ok: &mut bool) -> i64 {
+        match v { Value.Int(i) => i, _ => { *ok = false; 0 } }
+    }
+}
+
+// Also what a literal such as &1 is taken as.
+impl Column for i32 {
+    fn save(&self) -> Value { Value.Int(*self as i64) }
+    fn load(&self, v: &Value, ok: &mut bool) -> i32 {
+        match v {
+            Value.Int(i) => { if i > 2147483647 || i < -2147483648 { *ok = false; return 0; } i as i32 }
+            _ => { *ok = false; 0 }
+        }
+    }
+}
+
+impl Column for f64 {
+    fn save(&self) -> Value { Value.Float(*self) }
+    fn load(&self, v: &Value, ok: &mut bool) -> f64 {
+        match v { Value.Float(x) => x, _ => { *ok = false; 0.0 } }
+    }
+}
+
+impl Column for String {
+    fn save(&self) -> Value { Value.Text(text(self.as_str())) }
+    fn load(&self, v: &Value, ok: &mut bool) -> String {
+        match v { Value.Text(s) => text(s.as_str()), _ => { *ok = false; String.new() } }
+    }
+}
+
+const LIST_NAMES: i32 = 0;
+const SAVE: i32 = 1;
+const LOAD: i32 = 2;
+
+// Goes through the fields of a model, to list its columns, save them or load them.
+pub struct Fields {
+    mode: i32,
+    names: Vec<String>,
+    values: Vec<Value>, // what was saved, or the row to load
+    at: usize,
+    bad: String, // the first column whose value did not fit
+}
+
+fn fields_new(mode: i32, row: Vec<Value>) -> Fields {
+    Fields { mode: mode, names: Vec.new(), values: row, at: 0, bad: String.new() }
+}
+
+// col and opt are functions, not methods of Fields, because Blood only checks T: Column on
+// functions: a method would accept any type and crash when called.
+
+// A column that is never NULL.
+pub fn col<T: Column>(f: &mut Fields, name: &str, v: &T) -> T {
+    let mut ok: bool = true;
+    if f.mode == LOAD {
+        let cell: Value = f.take();
+        let r: T = v.load(&cell, &mut ok);
+        f.check(name, ok);
+        return r;
+    }
+    f.names.push(text(name));
+    let mut cell: Value = Value.Null;
+    if f.mode == SAVE { cell = v.save(); }
+    let r: T = v.load(&cell, &mut ok);
+    if f.mode == SAVE { f.values.push(cell); }
+    r
+}
+
+// A column that can be NULL. There is no Column for Option<T> because it would compile and then
+// recurse forever when called from generic code.
+// Blood does not check T: Column here. A type without it crashes the first time the model is used.
+pub fn opt<T: Column>(f: &mut Fields, name: &str, v: &Option<T>) -> Option<T> {
+    let mut cell: Value = Value.Null;
+    if f.mode == LOAD { cell = f.take(); } else { f.names.push(text(name)); }
+    if f.mode == SAVE {
+        match v {
+            Option.Some(x) => { cell = x.save(); }
+            Option.None => {}
+        }
+    }
+    let kind: &T = only_type();
+    let mut ok: bool = true;
+    // Also for a NULL, so that the crash above does not wait for the first row with a value.
+    let loaded: T = kind.load(&cell, &mut ok);
+    let mut r: Option<T> = Option.None;
+    match &cell {
+        Value.Null => {}
+        _ => { f.check(name, ok); r = Option.Some(loaded); }
+    }
+    if f.mode == SAVE { f.values.push(cell); }
+    r
+}
+
+impl Fields {
+    fn take(&mut self) -> Value {
+        let i: usize = self.at;
+        self.at = i + 1;
+        if i >= self.values.len() { return Value.Null; }
+        copy_value(&self.values[i])
+    }
+
+    fn check(&mut self, name: &str, ok: bool) {
+        if !ok && self.bad.len() == 0 { self.bad = text(name); }
+    }
+}
+
+// Blood cannot call T.function() on a type parameter, only a method on a value. This makes a
+// reference that serves to pick the method and nothing else. It points to memory that is never
+// mapped, so reading through it by mistake crashes instead of returning garbage.
+fn only_type<T>() -> &T {
+    let nowhere: usize = 4096;
+    let p: *const T = @unsafe { nowhere as *const T };
+    @unsafe { p as &T }
+}
+
+// ---- Queries ----
+
+// A condition on one column, made with the functions below.
+pub struct Condition {
+    column: String,
+    test: String,
+    has_value: bool,
+    value: Value,
+}
+
+fn compare(column: &str, sign: &str, v: Value) -> Condition {
+    Condition { column: text(column), test: text(sign), has_value: true, value: v }
+}
+pub fn eq<T: Column>(column: &str, v: &T) -> Condition { compare(column, " = ", v.save()) }
+pub fn ne<T: Column>(column: &str, v: &T) -> Condition { compare(column, " <> ", v.save()) }
+pub fn lt<T: Column>(column: &str, v: &T) -> Condition { compare(column, " < ", v.save()) }
+pub fn le<T: Column>(column: &str, v: &T) -> Condition { compare(column, " <= ", v.save()) }
+pub fn gt<T: Column>(column: &str, v: &T) -> Condition { compare(column, " > ", v.save()) }
+pub fn ge<T: Column>(column: &str, v: &T) -> Condition { compare(column, " >= ", v.save()) }
+pub fn is_null(column: &str) -> Condition {
+    Condition { column: text(column), test: text(" IS NULL"), has_value: false, value: Value.Null }
+}
+pub fn not_null(column: &str) -> Condition {
+    Condition { column: text(column), test: text(" IS NOT NULL"), has_value: false, value: Value.Null }
+}
+
+struct Order { column: String, desc: bool }
+
+// Which rows, in which order. Conditions are joined with AND.
+pub struct Query {
+    conditions: Vec<Condition>,
+    order: Vec<Order>,
+    max: i64,
+}
+
+// Every row, until it is narrowed down with filter.
+pub fn all() -> Query { Query { conditions: Vec.new(), order: Vec.new(), max: -1 } }
+
+impl Query {
+    pub fn filter(&mut self, c: Condition) -> &mut Query { self.conditions.push(c); self }
+    pub fn order_by(&mut self, column: &str) -> &mut Query {
+        self.order.push(Order { column: text(column), desc: false });
+        self
+    }
+    pub fn order_by_desc(&mut self, column: &str) -> &mut Query {
+        self.order.push(Order { column: text(column), desc: true });
+        self
+    }
+    pub fn limit(&mut self, n: i64) -> &mut Query { self.max = n; self }
+}
+
+// SQL being written. Names are the only outside text that goes in it: values are parameters.
+struct Sql {
+    out: String,
+    params: Vec<Value>,
+    dialect: Dialect,
+    bad_name: String, // the error to report if a name was refused
+}
+
+fn sql_new(db: &mut dyn Database) -> Sql {
+    Sql { out: String.new(), params: Vec.new(), dialect: db.dialect(), bad_name: String.new() }
+}
+
+// Letters, digits and _, not starting with a digit. Everything else is refused, not escaped.
+fn is_name(s: &str) -> bool {
+    let b: &[u8] = s.as_bytes();
+    if b.len() == 0 { return false; }
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c: i32 = b[i] as i32;
+        let letter: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+        let digit: bool = c >= 48 && c <= 57;
+        if !letter && !(digit && i > 0) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+impl Sql {
+    fn add(&mut self, s: &str) { self.out.push_str(s); }
+
+    // Quoted, so that a column can be called `order`. SQLite takes an unknown name in double
+    // quotes as a string, and a typo would go unnoticed; with backticks it is an error.
+    fn name(&mut self, s: &str) {
+        if !is_name(s) {
+            if self.bad_name.len() == 0 { self.bad_name = text("invalid name: "); self.bad_name.push_str(s); }
+            return;
+        }
+        let quote: &str = match self.dialect { Dialect.Postgres => "\"", _ => "`" };
+        self.out.push_str(quote);
+        self.out.push_str(s);
+        self.out.push_str(quote);
+    }
+
+    fn param(&mut self, v: &Value) {
+        self.params.push(copy_value(v));
+        match self.dialect {
+            Dialect.Postgres => {
+                self.out.push('$');
+                let n: &str = i64_to_string(self.params.len() as i64);
+                self.out.push_str(n);
+            }
+            _ => { self.out.push('?'); }
+        }
+    }
+
+    fn conditions(&mut self, q: &Query) {
+        let mut first: bool = true;
+        for c in &q.conditions {
+            self.add(if first { " WHERE " } else { " AND " });
+            first = false;
+            self.name(c.column.as_str());
+            self.add(c.test.as_str());
+            if c.has_value { self.param(&c.value); }
+        }
+    }
+}
+
+fn fail(db: &mut dyn Database, e: DbError, what: &str, name: &str) -> DbError {
+    let mut msg: String = text(what);
+    msg.push_str(name);
+    let slot: &mut String = db.message();
+    *slot = msg;
+    e
+}
+
+fn run(db: &mut dyn Database, sql: &Sql) -> Result<i64, DbError> {
+    if sql.bad_name.len() > 0 {
+        return Result.Err(fail(db, DbError.BadQuery, sql.bad_name.as_str(), ""));
+    }
+    db.execute(sql.out.as_str(), &sql.params)
+}
+
+// ---- Operations ----
+
+pub fn insert<M: Model>(db: &mut dyn Database, m: &M) -> Result<i64, DbError> {
+    let mut f: Fields = fields_new(SAVE, Vec.new());
+    let _copy: M = m.map(&mut f);
+    let mut sql: Sql = sql_new(db);
+    sql.add("INSERT INTO ");
+    sql.name(m.table());
+    let mut i: usize = 0;
+    while i < f.names.len() {
+        sql.add(if i == 0 { " (" } else { ", " });
+        sql.name(f.names[i].as_str());
+        i = i + 1;
+    }
+    i = 0;
+    while i < f.names.len() {
+        sql.add(if i == 0 { ") VALUES (" } else { ", " });
+        sql.param(&f.values[i]);
+        i = i + 1;
+    }
+    sql.add(")");
+    run(db, &sql)
+}
+
+// Selects the columns of M, which can be a model or a DTO with only some of its columns.
+pub fn find<M: Model>(db: &mut dyn Database, q: &Query) -> Result<Vec<M>, DbError> {
+    let kind: &M = only_type();
+    let mut cols: Fields = fields_new(LIST_NAMES, Vec.new());
+    let _blank: M = kind.map(&mut cols);
+    let mut sql: Sql = sql_new(db);
+    let mut i: usize = 0;
+    while i < cols.names.len() {
+        sql.add(if i == 0 { "SELECT " } else { ", " });
+        sql.name(cols.names[i].as_str());
+        i = i + 1;
+    }
+    sql.add(" FROM ");
+    sql.name(kind.table());
+    sql.conditions(q);
+    i = 0;
+    while i < q.order.len() {
+        sql.add(if i == 0 { " ORDER BY " } else { ", " });
+        sql.name(q.order[i].column.as_str());
+        if q.order[i].desc { sql.add(" DESC"); }
+        i = i + 1;
+    }
+    if q.max >= 0 {
+        sql.add(" LIMIT ");
+        sql.param(&Value.Int(q.max));
+    }
+    if sql.bad_name.len() > 0 {
+        return Result.Err(fail(db, DbError.BadQuery, sql.bad_name.as_str(), ""));
+    }
+    let rows: Vec<Vec<Value>> = match db.query(sql.out.as_str(), &sql.params) {
+        Result.Ok(r) => r,
+        Result.Err(e) => { return Result.Err(e); }
+    };
+    let mut out: Vec<M> = Vec.new();
+    for row in rows {
+        let mut f: Fields = fields_new(LOAD, row);
+        let m: M = kind.map(&mut f);
+        if f.bad.len() > 0 {
+            return Result.Err(fail(db, DbError.Mismatch, "the value does not fit the model in column ", f.bad.as_str()));
+        }
+        out.push(m);
+    }
+    Result.Ok(out)
+}
+
+// Sets the columns of `changes`, a model or a DTO with only the columns to change, in the rows
+// of q. Returns how many rows matched, also when they already had those values.
+pub fn update<M: Model>(db: &mut dyn Database, changes: &M, q: &Query) -> Result<i64, DbError> {
+    let mut f: Fields = fields_new(SAVE, Vec.new());
+    let _copy: M = changes.map(&mut f);
+    let mut sql: Sql = sql_new(db);
+    sql.add("UPDATE ");
+    sql.name(changes.table());
+    let mut i: usize = 0;
+    while i < f.names.len() {
+        sql.add(if i == 0 { " SET " } else { ", " });
+        sql.name(f.names[i].as_str());
+        sql.add(" = ");
+        sql.param(&f.values[i]);
+        i = i + 1;
+    }
+    if has_order(q) { return Result.Err(fail(db, DbError.BadQuery, "update takes no order or limit", "")); }
+    sql.conditions(q);
+    run(db, &sql)
+}
+
+pub fn delete(db: &mut dyn Database, table: &str, q: &Query) -> Result<i64, DbError> {
+    let mut sql: Sql = sql_new(db);
+    sql.add("DELETE FROM ");
+    sql.name(table);
+    if has_order(q) { return Result.Err(fail(db, DbError.BadQuery, "delete takes no order or limit", "")); }
+    sql.conditions(q);
+    run(db, &sql)
+}
+
+// Only MySQL has UPDATE ... LIMIT. Ignoring the limit would change more rows than asked.
+fn has_order(q: &Query) -> bool { q.max >= 0 || q.order.len() > 0 }
+
+// ---- Text and memory, shared with the drivers ----
+
+pub fn text(s: &str) -> String {
+    let mut o: String = String.new();
+    o.push_str(s);
+    o
+}
+
+pub fn copy_value(v: &Value) -> Value {
+    match v {
+        Value.Null => Value.Null,
+        Value.Int(i) => Value.Int(i),
+        Value.Float(x) => Value.Float(x),
+        Value.Text(s) => Value.Text(text(s.as_str())),
+    }
+}
+
+// Two modules cannot declare the same C function, so the drivers call these.
+pub fn alloc(bytes: u64) -> u64 {
+    // At least one byte, so that 0 only ever means out of memory.
+    let p: *mut u8 = Libc.calloc((bytes + 1) as usize, 1);
+    addr_of(@unsafe { p as *const u8 })
+}
+pub fn release(addr: u64) { Libc.free(as_ptr(addr)); }
+
+pub fn as_ptr(addr: u64) -> *mut u8 {
+    let a: usize = addr as usize;
+    @unsafe { a as *mut u8 }
+}
+
+// Blood only casts pointers to and from usize.
+pub fn addr_of(p: *const u8) -> u64 {
+    let a: usize = @unsafe { p as usize };
+    a as u64
+}
+
+// Never null: an empty String has no buffer, and the clients take a null pointer as NULL.
+pub fn str_ptr(s: &str) -> *const u8 {
+    if s.len() == 0 { return @unsafe { "\0" as *const u8 }; }
+    @unsafe { s as *const u8 }
+}
+
+pub fn c_text(s: &str) -> String {
+    let mut o: String = text(s);
+    o.push('\0');
+    o
+}
+
+// Copies n bytes from C memory. String has no from-bytes constructor and push(byte as char)
+// would re-encode bytes >= 0x80, so size it, then overwrite.
+pub fn copy_str(p: *const u8, n: usize) -> String {
+    let mut s: String = String.new();
+    let mut i: usize = 0;
+    while i < n {
+        s.push(' ');
+        i = i + 1;
+    }
+    let src: u64 = addr_of(p);
+    let dst: u64 = addr_of(str_ptr(s.as_str()));
+    i = 0;
+    while i < n {
+        ptr_write_u8(dst + i as u64, ptr_read_u8(src + i as u64));
+        i = i + 1;
+    }
+    s
+}
+
+pub fn c_str(p: *const u8) -> String {
+    if addr_of(p) == 0 { return String.new(); }
+    copy_str(p, Libc.strlen(p))
+}

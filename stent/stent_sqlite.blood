@@ -1,0 +1,209 @@
+// SQLite, through direct FFI calls to libsqlite3.
+
+mod stent;
+use stent.{Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of};
+
+bridge "C" Sq {
+    fn sqlite3_open(path: *const u8, db: *mut *mut u8) -> i32;
+    fn sqlite3_close(db: *mut u8) -> i32;
+    fn sqlite3_busy_timeout(db: *mut u8, ms: i32) -> i32;
+    fn sqlite3_errmsg(db: *mut u8) -> *const u8;
+    fn sqlite3_extended_errcode(db: *mut u8) -> i32;
+    fn sqlite3_changes(db: *mut u8) -> i32;
+    fn sqlite3_total_changes(db: *mut u8) -> i32;
+    fn sqlite3_prepare_v2(db: *mut u8, sql: *const u8, n: i32, st: *mut *mut u8, tail: *mut *mut u8) -> i32;
+    fn sqlite3_step(st: *mut u8) -> i32;
+    fn sqlite3_finalize(st: *mut u8) -> i32;
+    fn sqlite3_bind_parameter_count(st: *mut u8) -> i32;
+    fn sqlite3_bind_int64(st: *mut u8, i: i32, v: i64) -> i32;
+    fn sqlite3_bind_double(st: *mut u8, i: i32, v: f64) -> i32;
+    fn sqlite3_bind_null(st: *mut u8, i: i32) -> i32;
+    fn sqlite3_bind_text(st: *mut u8, i: i32, v: *const u8, n: i32, destructor: *const u8) -> i32;
+    fn sqlite3_column_count(st: *mut u8) -> i32;
+    fn sqlite3_column_type(st: *mut u8, i: i32) -> i32;
+    fn sqlite3_column_int64(st: *mut u8, i: i32) -> i64;
+    fn sqlite3_column_double(st: *mut u8, i: i32) -> f64;
+    fn sqlite3_column_text(st: *mut u8, i: i32) -> *const u8;
+    fn sqlite3_column_bytes(st: *mut u8, i: i32) -> i32;
+}
+
+const SQLITE_OK: i32 = 0;
+const SQLITE_ROW: i32 = 100;
+const SQLITE_DONE: i32 = 101;
+const TYPE_INTEGER: i32 = 1;
+const TYPE_FLOAT: i32 = 2;
+const TYPE_TEXT: i32 = 3;
+const TYPE_NULL: i32 = 5;
+
+pub struct Sqlite {
+    db: *mut u8,
+    error: String,
+}
+
+pub fn new() -> Sqlite { Sqlite { db: as_ptr(0), error: String.new() } }
+
+fn common_error(code: i32) -> DbError {
+    // Extended codes: SQLITE_CONSTRAINT_PRIMARYKEY, _UNIQUE and _ROWID.
+    if code == 1555 || code == 2067 || code == 2579 { return DbError.Duplicate; }
+    let base: i32 = code % 256;
+    if base == 19 { return DbError.Constraint; }
+    if base == 5 || base == 6 { return DbError.Conflict; } // busy, locked
+    if base == 14 { return DbError.Connection; } // cannot open
+    DbError.Other
+}
+
+impl Sqlite {
+    // path can be ":memory:".
+    pub fn open(&mut self, path: &str) -> Result<i64, DbError> {
+        let path_nul: String = c_text(path);
+        let mut db: *mut u8 = as_ptr(0);
+        let rc: i32 = Sq.sqlite3_open(str_ptr(path_nul.as_str()), @unsafe { &mut db as *mut *mut u8 });
+        self.db = db;
+        if rc != SQLITE_OK {
+            let e: DbError = self.failed();
+            self.close();
+            return Result.Err(e);
+        }
+        // Wait for another connection's write instead of failing at once.
+        Sq.sqlite3_busy_timeout(db, 5000);
+        Result.Ok(0)
+    }
+
+    pub fn close(&mut self) {
+        Sq.sqlite3_close(self.db);
+        self.db = as_ptr(0);
+    }
+
+    fn failed(&mut self) -> DbError {
+        self.error = c_str(Sq.sqlite3_errmsg(self.db));
+        common_error(Sq.sqlite3_extended_errcode(self.db))
+    }
+
+    fn refuse(&mut self, e: DbError, msg: &str) -> DbError {
+        self.error = text(msg);
+        e
+    }
+
+    // On Ok the caller finalizes the statement.
+    fn prepare(&mut self, sql: &str, params: &Vec<Value>) -> Result<*mut u8, DbError> {
+        let closed: bool = is_zero(self.db);
+        if closed { return Result.Err(self.refuse(DbError.Connection, "not connected")); }
+        let mut st: *mut u8 = as_ptr(0);
+        let mut tail: *mut u8 = as_ptr(0);
+        let sql_nul: String = c_text(sql);
+        if Sq.sqlite3_prepare_v2(self.db, str_ptr(sql_nul.as_str()), -1,
+            @unsafe { &mut st as *mut *mut u8 }, @unsafe { &mut tail as *mut *mut u8 }) != SQLITE_OK {
+            return Result.Err(self.failed());
+        }
+        // SQLite stops after the first statement and does not say so; the servers refuse.
+        let rest: String = c_str(@unsafe { tail as *const u8 });
+        if is_zero(st) || !is_blank(rest.as_str()) {
+            Sq.sqlite3_finalize(st);
+            return Result.Err(self.refuse(DbError.Other, "expected exactly one statement"));
+        }
+        // SQLite reads a parameter without a value as NULL.
+        if Sq.sqlite3_bind_parameter_count(st) as usize != params.len() {
+            Sq.sqlite3_finalize(st);
+            return Result.Err(self.refuse(DbError.Other, "wrong number of parameters"));
+        }
+        let mut i: i32 = 1;
+        for v in params {
+            let rc: i32 = match v {
+                Value.Null => Sq.sqlite3_bind_null(st, i),
+                Value.Int(n) => Sq.sqlite3_bind_int64(st, i, n),
+                Value.Float(x) => Sq.sqlite3_bind_double(st, i, x),
+                Value.Text(s) => bind_text(st, i, s.as_str()),
+            };
+            if rc != SQLITE_OK {
+                let e: DbError = self.failed();
+                Sq.sqlite3_finalize(st);
+                return Result.Err(e);
+            }
+            i = i + 1;
+        }
+        Result.Ok(st)
+    }
+}
+
+fn is_zero(p: *mut u8) -> bool { addr_of(@unsafe { p as *const u8 }) == 0 }
+
+fn is_blank(s: &str) -> bool {
+    let b: &[u8] = s.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c: i32 = b[i] as i32;
+        i = i + 1;
+        if c != 32 && c != 9 && c != 10 && c != 13 && c != 59 { return false; }
+    }
+    true
+}
+
+fn bind_text(st: *mut u8, i: i32, v: &str) -> i32 {
+    // -1 = SQLITE_TRANSIENT: SQLite copies the bytes before returning.
+    // Goes through i64: a bare literal cast to a pointer is cut to 32 bits.
+    let minus_one: i64 = -1;
+    let addr: usize = minus_one as usize;
+    let transient: *const u8 = @unsafe { addr as *const u8 };
+    Sq.sqlite3_bind_text(st, i, str_ptr(v), v.len() as i32, transient)
+}
+
+impl Database for Sqlite {
+    fn dialect(&self) -> Dialect { Dialect.Sqlite }
+    fn message(&mut self) -> &mut String { &mut self.error }
+
+    fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> {
+        let st: *mut u8 = match self.prepare(sql, params) {
+            Result.Ok(s) => s,
+            Result.Err(e) => { return Result.Err(e); }
+        };
+        let before: i32 = Sq.sqlite3_total_changes(self.db);
+        let mut rc: i32 = Sq.sqlite3_step(st);
+        while rc == SQLITE_ROW { rc = Sq.sqlite3_step(st); }
+        if rc != SQLITE_DONE {
+            let e: DbError = self.failed();
+            Sq.sqlite3_finalize(st);
+            return Result.Err(e);
+        }
+        Sq.sqlite3_finalize(st);
+        // sqlite3_changes keeps the count of an earlier statement if this one changed nothing.
+        if Sq.sqlite3_total_changes(self.db) == before { return Result.Ok(0); }
+        Result.Ok(Sq.sqlite3_changes(self.db) as i64)
+    }
+
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+        let st: *mut u8 = match self.prepare(sql, params) {
+            Result.Ok(s) => s,
+            Result.Err(e) => { return Result.Err(e); }
+        };
+        let cols: i32 = Sq.sqlite3_column_count(st);
+        let mut out: Vec<Vec<Value>> = Vec.new();
+        let mut rc: i32 = Sq.sqlite3_step(st);
+        while rc == SQLITE_ROW {
+            let mut row: Vec<Value> = Vec.new();
+            let mut i: i32 = 0;
+            while i < cols {
+                let kind: i32 = Sq.sqlite3_column_type(st, i);
+                if kind == TYPE_NULL { row.push(Value.Null); }
+                else if kind == TYPE_INTEGER { row.push(Value.Int(Sq.sqlite3_column_int64(st, i))); }
+                else if kind == TYPE_FLOAT { row.push(Value.Float(Sq.sqlite3_column_double(st, i))); }
+                else if kind == TYPE_TEXT {
+                    let p: *const u8 = Sq.sqlite3_column_text(st, i);
+                    row.push(Value.Text(copy_str(p, Sq.sqlite3_column_bytes(st, i) as usize)));
+                } else {
+                    Sq.sqlite3_finalize(st);
+                    return Result.Err(self.refuse(DbError.Mismatch, "a column has a type that is not supported yet"));
+                }
+                i = i + 1;
+            }
+            out.push(row);
+            rc = Sq.sqlite3_step(st);
+        }
+        if rc != SQLITE_DONE {
+            let e: DbError = self.failed();
+            Sq.sqlite3_finalize(st);
+            return Result.Err(e);
+        }
+        Sq.sqlite3_finalize(st);
+        Result.Ok(out)
+    }
+}
