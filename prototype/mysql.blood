@@ -84,7 +84,9 @@ fn c_str(p: *const u8) -> String {
 }
 
 fn binds_new(n: u64) -> Binds {
-    let p: *mut u8 = My.calloc(n as usize, (BIND_SIZE + CELL_SIZE) as usize);
+    // At least one byte, so that a null pointer only ever means out of memory. The bind_*
+    // functions then do nothing, and run returns the error.
+    let p: *mut u8 = My.calloc((n * (BIND_SIZE + CELL_SIZE) + 1) as usize, 1);
     Binds { addr: addr_of(p), n: n }
 }
 
@@ -92,6 +94,7 @@ fn bind_at(b: &Binds, i: u64) -> u64 { b.addr + i * BIND_SIZE }
 fn cell_at(b: &Binds, i: u64) -> u64 { b.addr + b.n * BIND_SIZE + i * CELL_SIZE }
 
 fn set_bind(b: &Binds, i: u64, kind: i32, buffer: u64, len: u64) {
+    if b.addr == 0 { return; }
     let bind: u64 = bind_at(b, i);
     ptr_write_i32(bind + BIND_BUFFER_TYPE, kind);
     ptr_write_u64(bind + BIND_BUFFER, buffer);
@@ -99,11 +102,13 @@ fn set_bind(b: &Binds, i: u64, kind: i32, buffer: u64, len: u64) {
 }
 
 fn bind_i64(b: &Binds, i: u64, v: i64) {
+    if b.addr == 0 { return; }
     ptr_write_i64(cell_at(b, i), v);
     set_bind(b, i, TYPE_LONGLONG, cell_at(b, i), 8);
 }
 
 fn bind_f64(b: &Binds, i: u64, v: f64) {
+    if b.addr == 0 { return; }
     ptr_write_f64(cell_at(b, i), v);
     set_bind(b, i, TYPE_DOUBLE, cell_at(b, i), 8);
 }
@@ -140,6 +145,11 @@ fn column_str(st: *mut u8, b: &Binds, i: u64) -> Result<String, i32> {
     let buf: *mut u8 = My.calloc(n as usize, 1);
     let one: Binds = binds_new(1);
     let buf_addr: u64 = addr_of(buf);
+    if buf_addr == 0 || one.addr == 0 {
+        My.free(as_ptr(one.addr));
+        My.free(as_ptr(buf_addr));
+        return Result.Err(CR_OUT_OF_MEMORY);
+    }
     set_bind(&one, 0, TYPE_STRING, buf_addr, n);
     let rc: i32 = My.mysql_stmt_fetch_column(st, as_ptr(bind_at(&one, 0)), i as u32, 0);
     let s: String = copy_str(@unsafe { buf as *const u8 }, n as usize);
@@ -175,6 +185,7 @@ fn connect(c: &mut Conn, host: *const u8, user: *const u8, pass: *const u8, name
 
 // Prepares and executes sql. On Ok the caller closes the statement.
 fn run(c: &mut Conn, sql: &str, params: &Binds) -> Result<*mut u8, i32> {
+    if params.addr == 0 { return Result.Err(fail(c, CR_OUT_OF_MEMORY, "out of memory")); }
     let st: *mut u8 = My.mysql_stmt_init(c.db);
     let st_addr: u64 = addr_of(st);
     if st_addr == 0 { return Result.Err(fail(c, CR_OUT_OF_MEMORY, "out of memory")); }
@@ -247,6 +258,10 @@ fn select_min_score(c: &mut Conn, min: f64) -> Result<Vec<User>, i32> {
         Result.Err(e) => { return Result.Err(e); }
     };
     let b: Binds = binds_new(My.mysql_stmt_field_count(st) as u64);
+    if b.addr == 0 {
+        My.mysql_stmt_close(st);
+        return Result.Err(fail(c, CR_OUT_OF_MEMORY, "out of memory"));
+    }
     bind_column(&b, 0, TYPE_LONGLONG);
     bind_column(&b, 1, TYPE_STRING);
     bind_column(&b, 2, TYPE_DOUBLE);
@@ -264,6 +279,7 @@ fn select_min_score(c: &mut Conn, min: f64) -> Result<Vec<User>, i32> {
     My.free(as_ptr(b.addr));
     if lost != 0 {
         My.mysql_stmt_close(st);
+        if lost == CR_OUT_OF_MEMORY { return Result.Err(fail(c, lost, "out of memory")); }
         if lost == ER_BAD_NULL { return Result.Err(fail(c, lost, "NULL in a column the model requires")); }
         return Result.Err(fail(c, lost, "a column could not be read without losing data"));
     }

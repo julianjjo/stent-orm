@@ -238,3 +238,17 @@ fn statements_without_a_connection_replace_the_old_error() {
     }
     assert_client_error(&c);
 }
+
+#[test]
+fn parameters_that_do_not_fit_in_memory_are_an_error() {
+    // 2^50 parameters: calloc returns null.
+    let p: Params = params_new(1125899906842624);
+    assert_eq_u64(p.addr, 0);
+    bind_i64(&p, 0, 1);
+    bind_f64(&p, 1, 1.0);
+    bind_text(&p, 2, "x");
+    bind_null(&p, 3);
+    let mut c: Conn = Conn { db: as_ptr(0), state: text("old"), error: text("old") };
+    assert_eq_int(code(exec(&mut c, "SELECT 1", &p)), 7);
+    assert_eq_str(c.error.as_str(), "out of memory");
+}

@@ -55,7 +55,7 @@ fn open_reports_a_path_that_cannot_be_opened() {
 fn bad_sql_returns_code_and_message() {
     let db: *mut u8 = memory_db();
     assert_eq_int(code(exec(db, "SELEC 1")), 1);
-    let msg: String = errmsg(db);
+    let msg: String = errmsg(db, 1);
     assert_eq_str(msg.as_str(), "near \"SELEC\": syntax error");
     close_without_leaks(db);
 }
@@ -79,7 +79,7 @@ fn insert_and_select_without_a_table_fail() {
     let db: *mut u8 = memory_db();
     assert_eq_int(code(insert(db, &user(1, "a", 1.0))), 1);
     assert_eq_int(select_code(select_min_score(db, 0.0)), 1);
-    let msg: String = errmsg(db);
+    let msg: String = errmsg(db, 1);
     assert_eq_str(msg.as_str(), "no such table: users");
     close_without_leaks(db);
 }
@@ -224,7 +224,23 @@ fn an_error_while_reading_rows_is_not_a_short_result() {
     assert_eq_int(code(exec(db, "INSERT INTO t VALUES (1, 1), (2, -9223372036854775808)")), 0);
     assert_eq_int(code(exec(db, "CREATE VIEW users AS SELECT id, 'a' AS name, 9.0 AS score, abs(n) AS email FROM t")), 0);
     assert_eq_int(select_code(select_min_score(db, 0.0)), 1);
-    let msg: String = errmsg(db);
+    let msg: String = errmsg(db, 1);
     assert_eq_str(msg.as_str(), "integer overflow");
+    close_without_leaks(db);
+}
+
+#[test]
+fn null_in_a_required_column_is_an_error() {
+    // Only id and name: the query's filter never returns a NULL score.
+    let db: *mut u8 = memory_db();
+    assert_eq_int(code(exec(db, "CREATE TABLE users(id INTEGER, name TEXT, score REAL, email TEXT)")), 0);
+    assert_eq_int(code(exec(db, "INSERT INTO users VALUES (1, 'a', 1, NULL), (2, NULL, 1, NULL)")), 0);
+    assert_eq_int(select_code(select_min_score(db, 0.0)), 20);
+    let msg: String = errmsg(db, 20);
+    assert_eq_str(msg.as_str(), "datatype mismatch");
+    assert_eq_int(code(exec(db, "UPDATE users SET id = NULL, name = 'b' WHERE id = 2")), 0);
+    assert_eq_int(select_code(select_min_score(db, 0.0)), 20);
+    assert_eq_int(code(exec(db, "DELETE FROM users WHERE id IS NULL")), 0);
+    assert_eq_usize(rows(select_min_score(db, 0.0)).len(), 1);
     close_without_leaks(db);
 }
