@@ -1,0 +1,19 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # Skipped until the prototype is on main, so the check can already exist.
+      - name: Prototype against SQLite
+        if: hashFiles('prototype/Dockerfile') != ''
+        run: |
+          docker build -t stent-proto prototype
+          docker run --rm stent-proto
