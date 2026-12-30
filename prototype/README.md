@@ -26,6 +26,18 @@ database you care about.
 Tested with Blood `3ceccbd` (2026-12-12), Linux x86-64, SQLite 3.45.1, libmysqlclient 8.0.46,
 libpq 16.16.
 
+## Tests
+
+```
+docker run --rm stent-proto bash unit.sh
+```
+
+runs the `#[test]` functions of `common_test`, `sqlite_test`, `mysql_test` and `postgres_test`, which
+need no server: SQLite runs in memory, and the other two test the memory they exchange with the client
+library and the errors it returns. Name some to run only those: `bash unit.sh sqlite_test`.
+`mysql_server_test` and `postgres_server_test` need a server, so the two compose checks run them.
+`unit.sh` says why it does not use `blood test`.
+
 ## How MySQL differs from SQLite
 
 - Parameters and result columns go through an array of `MYSQL_BIND` structs. `mysql.blood` writes

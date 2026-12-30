@@ -1,0 +1,240 @@
+// Unit tests of postgres.blood that need no server: the parameter block, reading results
+// built in memory with libpq, and errors that come from the client. Run by unit.sh.
+// The offsets are written as numbers so that a wrong one is noticed.
+
+bridge "C" PqTest {
+    fn PQmakeEmptyPGresult(db: *mut u8, status: i32) -> *mut u8;
+    fn PQsetResultAttrs(res: *mut u8, n: i32, attrs: *mut u8) -> i32;
+    fn PQsetvalue(res: *mut u8, row: i32, col: i32, value: *const u8, len: i32) -> i32;
+}
+
+fn code(r: Result<i32, i32>) -> i32 {
+    match r {
+        Result.Ok(_) => 0,
+        Result.Err(e) => e,
+    }
+}
+
+fn byte(addr: u64) -> i32 { ptr_read_u8(addr) as i32 }
+
+fn assert_bytes(addr: u64, a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) {
+    assert_eq_int(byte(addr), a);
+    assert_eq_int(byte(addr + 1), b);
+    assert_eq_int(byte(addr + 2), c);
+    assert_eq_int(byte(addr + 3), d);
+    assert_eq_int(byte(addr + 4), e);
+    assert_eq_int(byte(addr + 5), f);
+    assert_eq_int(byte(addr + 6), g);
+    assert_eq_int(byte(addr + 7), h);
+}
+
+// A result with one column of the given type and no rows. PGresAttDesc is 32 bytes:
+// name pointer, table id, column id, format (at 16), type (at 20), type length, modifier.
+fn one_column(oid: i32) -> *mut u8 {
+    let res: *mut u8 = PqTest.PQmakeEmptyPGresult(as_ptr(0), PGRES_TUPLES_OK);
+    let attr: u64 = addr_of(@unsafe { Pq.calloc(1, 32) as *const u8 });
+    ptr_write_u64(attr, addr_of(str_ptr("c\0")));
+    ptr_write_i32(attr + 16, BINARY);
+    ptr_write_i32(attr + 20, oid);
+    assert(PqTest.PQsetResultAttrs(res, 1, as_ptr(attr)) != 0);
+    res
+}
+
+fn add_row(res: *mut u8, value: *const u8, len: i32) {
+    assert(PqTest.PQsetvalue(res, Pq.PQntuples(res), 0, value, len) != 0);
+}
+
+fn disconnected() -> Conn {
+    // Port 5432 of this container.
+    let c: Conn = Conn { db: Pq.PQconnectdb(str_ptr("host=127.0.0.1\0")), state: text("old"), error: text("old") };
+    assert(Pq.PQstatus(c.db) != 0);
+    c
+}
+
+fn assert_client_error(c: &Conn) {
+    assert_eq_usize(c.state.len(), 0);
+    assert(c.error.len() > 0);
+    assert(c.error.as_str() != "old");
+}
+
+#[test]
+fn copy_reversed_turns_eight_bytes_around() {
+    let mem: u64 = addr_of(@unsafe { Pq.calloc(3, 8) as *const u8 });
+    let mut i: u64 = 0;
+    while i < 8 {
+        ptr_write_u8(mem + i, (i + 1) as u8);
+        i = i + 1;
+    }
+    copy_reversed(mem, mem + 8);
+    assert_bytes(mem, 1, 2, 3, 4, 5, 6, 7, 8);
+    assert_bytes(mem + 8, 8, 7, 6, 5, 4, 3, 2, 1);
+    assert_bytes(mem + 16, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+#[test]
+fn bind_i64_is_big_endian() {
+    let p: Params = params_new(1);
+    bind_i64(&p, 0, 258);
+    assert_bytes(p.addr + 8, 0, 0, 0, 0, 0, 0, 1, 2);
+    bind_i64(&p, 0, -2);
+    assert_bytes(p.addr + 8, 255, 255, 255, 255, 255, 255, 255, 254);
+    bind_i64(&p, 0, 9223372036854775807);
+    assert_bytes(p.addr + 8, 127, 255, 255, 255, 255, 255, 255, 255);
+    bind_i64(&p, 0, -9223372036854775807 - 1);
+    assert_bytes(p.addr + 8, 128, 0, 0, 0, 0, 0, 0, 0);
+}
+
+#[test]
+fn bind_f64_is_big_endian() {
+    // IEEE 754: 1.0 is 3FF0000000000000 and -0.1 is BFB999999999999A.
+    let p: Params = params_new(1);
+    bind_f64(&p, 0, 1.0);
+    assert_bytes(p.addr + 8, 63, 240, 0, 0, 0, 0, 0, 0);
+    bind_f64(&p, 0, -0.1);
+    assert_bytes(p.addr + 8, 191, 185, 153, 153, 153, 153, 153, 154);
+}
+
+#[test]
+fn parameters_go_to_their_own_arrays() {
+    // For 3 parameters: pointers at 0, cells at 24, types at 48, lengths at 60, formats at 72.
+    let p: Params = params_new(3);
+    let s: String = text("ñ🩸");
+    bind_i64(&p, 0, 1);
+    bind_text(&p, 1, s.as_str());
+    bind_f64(&p, 2, 1.0);
+    assert_eq_u64(ptr_read_u64(p.addr), p.addr + 24);
+    assert_eq_u64(ptr_read_u64(p.addr + 8), addr_of(str_ptr(s.as_str())));
+    assert_eq_u64(ptr_read_u64(p.addr + 16), p.addr + 40);
+    assert_eq_int(ptr_read_i32(p.addr + 48), 20);
+    assert_eq_int(ptr_read_i32(p.addr + 52), 25);
+    assert_eq_int(ptr_read_i32(p.addr + 56), 701);
+    assert_eq_int(ptr_read_i32(p.addr + 60), 8);
+    assert_eq_int(ptr_read_i32(p.addr + 64), 6);
+    assert_eq_int(ptr_read_i32(p.addr + 68), 8);
+    assert_eq_int(ptr_read_i32(p.addr + 72), 1);
+    assert_eq_int(ptr_read_i32(p.addr + 76), 1);
+    assert_eq_int(ptr_read_i32(p.addr + 80), 1);
+    assert_bytes(p.addr + 24, 0, 0, 0, 0, 0, 0, 0, 1);
+    assert_bytes(p.addr + 40, 63, 240, 0, 0, 0, 0, 0, 0);
+}
+
+#[test]
+fn empty_text_is_not_a_null_pointer_but_null_is() {
+    let p: Params = params_new(2);
+    let empty: String = String.new();
+    bind_text(&p, 0, empty.as_str());
+    assert(ptr_read_u64(p.addr) != 0);
+    assert_eq_int(ptr_read_i32(p.addr + 40), 0);
+    bind_text(&p, 1, "x");
+    bind_null(&p, 1);
+    assert_eq_u64(ptr_read_u64(p.addr + 8), 0);
+    assert_eq_int(ptr_read_i32(p.addr + 36), 0);
+    assert_eq_int(ptr_read_i32(p.addr + 44), 0);
+}
+
+#[test]
+fn no_parameters_is_not_out_of_memory() {
+    let p: Params = params_new(0);
+    assert(p.addr != 0);
+    assert_eq_u64(p.n, 0);
+}
+
+#[test]
+fn column_i64_reads_what_bind_i64_writes() {
+    let p: Params = params_new(1);
+    let res: *mut u8 = one_column(OID_INT8);
+    let cell: *const u8 = @unsafe { as_ptr(p.addr + 8) as *const u8 };
+    bind_i64(&p, 0, 9007199254740993);
+    add_row(res, cell, 8);
+    bind_i64(&p, 0, -9223372036854775807 - 1);
+    add_row(res, cell, 8);
+    bind_i64(&p, 0, 9223372036854775807);
+    add_row(res, cell, 8);
+    assert_eq_i64(column_i64(res, 0, 0), 9007199254740993);
+    assert_eq_i64(column_i64(res, 1, 0), -9223372036854775807 - 1);
+    assert_eq_i64(column_i64(res, 2, 0), 9223372036854775807);
+}
+
+#[test]
+fn columns_are_read_as_big_endian() {
+    let ints: *mut u8 = one_column(OID_INT8);
+    add_row(ints, str_ptr("\0\0\0\0\0\0AB"), 8);
+    assert_eq_i64(column_i64(ints, 0, 0), 16706);
+    // 40 40 00 ... is 32.0.
+    let floats: *mut u8 = one_column(OID_FLOAT8);
+    add_row(floats, str_ptr("@@\0\0\0\0\0\0"), 8);
+    assert(column_f64(floats, 0, 0) == 32.0);
+}
+
+#[test]
+fn column_f64_reads_what_bind_f64_writes() {
+    let p: Params = params_new(1);
+    let res: *mut u8 = one_column(OID_FLOAT8);
+    bind_f64(&p, 0, -1234567.890625);
+    add_row(res, @unsafe { as_ptr(p.addr + 8) as *const u8 }, 8);
+    assert(column_f64(res, 0, 0) == -1234567.890625);
+}
+
+#[test]
+fn column_str_uses_the_length_and_tells_empty_from_null() {
+    let null: *const u8 = @unsafe { 0 as *const u8 };
+    let res: *mut u8 = one_column(OID_TEXT);
+    add_row(res, str_ptr("ñ\0🩸 not this"), 7);
+    add_row(res, str_ptr(""), 0);
+    add_row(res, null, -1);
+    let s: String = column_str(res, 0, 0);
+    assert_eq_str(s.as_str(), "ñ\0🩸");
+    assert(!column_is_null(res, 0, 0));
+    assert(!column_is_null(res, 1, 0));
+    assert_eq_usize(column_str(res, 1, 0).len(), 0);
+    assert(column_is_null(res, 2, 0));
+}
+
+#[test]
+fn is_type_compares_the_column_type() {
+    let res: *mut u8 = one_column(OID_INT8);
+    assert(is_type(res, 0, OID_INT8));
+    // 23 is INT, which has 4 bytes.
+    assert(!is_type(res, 0, 23));
+    assert(!is_type(one_column(23), 0, OID_INT8));
+}
+
+#[test]
+fn c_str_of_a_null_pointer_is_empty() {
+    assert_eq_usize(c_str(@unsafe { 0 as *const u8 }).len(), 0);
+    let s: String = c_str(str_ptr("42P01\0rest"));
+    assert_eq_str(s.as_str(), "42P01");
+}
+
+#[test]
+fn fail_replaces_state_and_message() {
+    let mut c: Conn = Conn { db: as_ptr(0), state: text("old"), error: text("old") };
+    assert_eq_int(fail(&mut c, "42804", "new"), 7);
+    assert_eq_str(c.state.as_str(), "42804");
+    assert_eq_str(c.error.as_str(), "new");
+}
+
+#[test]
+fn out_of_memory_is_reported_before_sending() {
+    let mut c: Conn = Conn { db: as_ptr(0), state: text("old"), error: text("old") };
+    assert_eq_int(code(exec(&mut c, "SELECT 1", &Params { addr: 0, n: 1 })), 7);
+    assert_eq_str(c.state.as_str(), "");
+    assert_eq_str(c.error.as_str(), "out of memory");
+}
+
+#[test]
+fn statements_without_a_connection_replace_the_old_error() {
+    let mut c: Conn = disconnected();
+    assert_eq_int(code(exec(&mut c, "SELECT 1", &params_new(0))), 7);
+    assert_client_error(&c);
+    let u: User = User { id: 1, name: text("a"), score: 1.0, email: Option.None };
+    c.error = text("old");
+    assert_eq_int(code(insert(&mut c, &u)), 7);
+    assert_client_error(&c);
+    c.error = text("old");
+    match select_min_score(&mut c, 0.0) {
+        Result.Ok(_) => panic("select worked without a connection"),
+        Result.Err(e) => assert_eq_int(e, 7),
+    }
+    assert_client_error(&c);
+}

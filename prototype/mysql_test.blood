@@ -1,0 +1,247 @@
+// Unit tests of mysql.blood that need no server: the MYSQL_BIND memory, reading a row from
+// it, and errors that come from the client. Run by unit.sh.
+// The offsets are written as numbers so that a wrong constant is noticed.
+
+fn code(r: Result<i32, i32>) -> i32 {
+    match r {
+        Result.Ok(_) => 0,
+        Result.Err(e) => e,
+    }
+}
+
+fn str_addr(s: &str) -> u64 {
+    let a: usize = @unsafe { str_ptr(s) as usize };
+    a as u64
+}
+
+fn assert_all_zero(from: u64, n: u64) {
+    let mut i: u64 = 0;
+    while i < n {
+        assert_eq_int(ptr_read_u8(from + i) as i32, 0);
+        i = i + 1;
+    }
+}
+
+fn disconnected() -> Conn {
+    Conn { db: My.mysql_init(as_ptr(0)), error: String.new() }
+}
+
+// The four result columns of select_min_score, as if a row had been fetched into them.
+// Both texts have length 0, so reading them does not need a statement.
+fn row_binds() -> Binds {
+    let b: Binds = binds_new(4);
+    bind_column(&b, 0, TYPE_LONGLONG);
+    bind_column(&b, 1, TYPE_STRING);
+    bind_column(&b, 2, TYPE_DOUBLE);
+    bind_column(&b, 3, TYPE_STRING);
+    ptr_write_i64(cell_at(&b, 0), -7);
+    ptr_write_f64(cell_at(&b, 2), 2.5);
+    b
+}
+
+fn read_code(b: &Binds) -> i32 {
+    match read_user(as_ptr(0), b) {
+        Result.Ok(_) => 0,
+        Result.Err(e) => e,
+    }
+}
+
+#[test]
+fn binds_start_zeroed_and_do_not_overlap() {
+    let b: Binds = binds_new(3);
+    assert_eq_u64(b.n, 3);
+    assert_all_zero(b.addr, 3 * 136);
+    assert_eq_u64(bind_at(&b, 0), b.addr);
+    assert_eq_u64(bind_at(&b, 2), b.addr + 224);
+    assert_eq_u64(cell_at(&b, 0), b.addr + 336);
+    assert_eq_u64(cell_at(&b, 2), b.addr + 384);
+}
+
+#[test]
+fn bind_i64_writes_type_pointer_length_and_value() {
+    let b: Binds = binds_new(1);
+    let min: i64 = -9223372036854775807 - 1;
+    bind_i64(&b, 0, min);
+    assert_eq_int(ptr_read_i32(b.addr + 96), 8);
+    assert_eq_u64(ptr_read_u64(b.addr + 16), b.addr + 112);
+    assert_eq_u64(ptr_read_u64(b.addr + 64), 8);
+    assert_eq_i64(ptr_read_i64(b.addr + 112), min);
+    bind_i64(&b, 0, 9223372036854775807);
+    assert_eq_i64(ptr_read_i64(b.addr + 112), 9223372036854775807);
+}
+
+#[test]
+fn bind_f64_writes_type_pointer_length_and_value() {
+    let b: Binds = binds_new(1);
+    bind_f64(&b, 0, -0.1);
+    assert_eq_int(ptr_read_i32(b.addr + 96), 5);
+    assert_eq_u64(ptr_read_u64(b.addr + 16), b.addr + 112);
+    assert_eq_u64(ptr_read_u64(b.addr + 64), 8);
+    assert(ptr_read_f64(b.addr + 112) == -0.1);
+}
+
+#[test]
+fn bind_text_points_at_the_string_and_counts_bytes() {
+    let b: Binds = binds_new(1);
+    let s: String = text("ñ🩸");
+    bind_text(&b, 0, s.as_str());
+    assert_eq_int(ptr_read_i32(b.addr + 96), 254);
+    assert_eq_u64(ptr_read_u64(b.addr + 16), str_addr(s.as_str()));
+    assert_eq_u64(ptr_read_u64(b.addr + 64), 6);
+}
+
+#[test]
+fn bind_null_replaces_an_earlier_value() {
+    let b: Binds = binds_new(1);
+    bind_i64(&b, 0, 5);
+    bind_null(&b, 0);
+    assert_eq_int(ptr_read_i32(b.addr + 96), 6);
+    assert_eq_u64(ptr_read_u64(b.addr + 16), 0);
+    assert_eq_u64(ptr_read_u64(b.addr + 64), 0);
+}
+
+#[test]
+fn a_bind_does_not_touch_its_neighbours() {
+    let b: Binds = binds_new(3);
+    bind_i64(&b, 1, -1);
+    bind_column(&b, 1, TYPE_LONGLONG);
+    assert_all_zero(bind_at(&b, 0), 112);
+    assert_all_zero(bind_at(&b, 2), 112);
+    assert_all_zero(cell_at(&b, 0), 24);
+    assert_all_zero(cell_at(&b, 2), 24);
+}
+
+#[test]
+fn a_number_column_gets_8_bytes_and_a_text_column_none() {
+    let b: Binds = binds_new(2);
+    bind_column(&b, 0, TYPE_DOUBLE);
+    bind_column(&b, 1, TYPE_STRING);
+    assert_eq_int(ptr_read_i32(b.addr + 96), 5);
+    assert_eq_u64(ptr_read_u64(b.addr + 64), 8);
+    assert_eq_int(ptr_read_i32(b.addr + 112 + 96), 254);
+    assert_eq_u64(ptr_read_u64(b.addr + 112 + 64), 0);
+}
+
+#[test]
+fn a_column_points_at_its_own_cell() {
+    let b: Binds = binds_new(2);
+    bind_column(&b, 1, TYPE_LONGLONG);
+    let bind: u64 = b.addr + 112;
+    let cell: u64 = b.addr + 224 + 24;
+    assert_eq_u64(ptr_read_u64(bind + 16), cell);
+    assert_eq_u64(ptr_read_u64(bind), cell + 8);
+    assert_eq_u64(ptr_read_u64(bind + 8), cell + 16);
+    assert_eq_u64(ptr_read_u64(bind + 24), cell + 17);
+}
+
+#[test]
+fn null_and_lost_data_flags_are_independent() {
+    let b: Binds = binds_new(2);
+    ptr_write_u8(cell_at(&b, 0) + 16, 1);
+    ptr_write_u8(cell_at(&b, 1) + 17, 1);
+    assert(column_is_null(&b, 0));
+    assert(!column_lost_data(&b, 0));
+    assert(!column_is_null(&b, 1));
+    assert(column_lost_data(&b, 1));
+}
+
+#[test]
+fn read_user_takes_each_field_from_its_column() {
+    let b: Binds = row_binds();
+    match read_user(as_ptr(0), &b) {
+        Result.Ok(u) => {
+            assert_eq_i64(u.id, -7);
+            assert_eq_usize(u.name.len(), 0);
+            assert(u.score == 2.5);
+            match &u.email {
+                Option.Some(e) => assert_eq_usize(e.len(), 0),
+                Option.None => panic("empty email came back as NULL"),
+            }
+        }
+        Result.Err(_) => panic("read_user failed"),
+    }
+}
+
+#[test]
+fn read_user_reads_a_null_email_as_none() {
+    let b: Binds = row_binds();
+    ptr_write_u8(cell_at(&b, 3) + 16, 1);
+    match read_user(as_ptr(0), &b) {
+        Result.Ok(u) => {
+            match &u.email {
+                Option.Some(_) => panic("NULL email came back as text"),
+                Option.None => {}
+            }
+        }
+        Result.Err(_) => panic("read_user failed"),
+    }
+}
+
+#[test]
+fn read_user_rejects_a_number_that_did_not_fit() {
+    let id: Binds = row_binds();
+    ptr_write_u8(cell_at(&id, 0) + 17, 1);
+    assert_eq_int(read_code(&id), 2032);
+    let score: Binds = row_binds();
+    ptr_write_u8(cell_at(&score, 2) + 17, 1);
+    assert_eq_int(read_code(&score), 2032);
+}
+
+#[test]
+fn read_user_accepts_text_marked_as_cut() {
+    // The client always marks it, because text columns have no buffer.
+    let b: Binds = row_binds();
+    ptr_write_u8(cell_at(&b, 1) + 17, 1);
+    ptr_write_u8(cell_at(&b, 3) + 17, 1);
+    assert_eq_int(read_code(&b), 0);
+}
+
+#[test]
+fn text_that_cannot_be_fetched_is_an_error() {
+    let c: Conn = disconnected();
+    let st: *mut u8 = My.mysql_stmt_init(c.db);
+    let b: Binds = row_binds();
+    ptr_write_u64(cell_at(&b, 1) + 8, 3);
+    match column_str(st, &b, 1) {
+        Result.Ok(_) => panic("read text without a row"),
+        Result.Err(e) => assert_eq_int(e, 1),
+    }
+    match read_user(st, &b) {
+        Result.Ok(_) => panic("read a row without its name"),
+        Result.Err(e) => assert_eq_int(e, 1),
+    }
+}
+
+#[test]
+fn fail_replaces_the_message_and_returns_the_code() {
+    let mut c: Conn = disconnected();
+    assert_eq_int(fail(&mut c, 2008, "first"), 2008);
+    assert_eq_int(fail(&mut c, 2034, "second"), 2034);
+    assert_eq_str(c.error.as_str(), "second");
+}
+
+#[test]
+fn connect_reports_a_server_that_is_not_there() {
+    // Port 3306 of this container.
+    let mut c: Conn = disconnected();
+    let user: *const u8 = str_ptr("stent\0");
+    assert_eq_int(connect(&mut c, str_ptr("127.0.0.1\0"), user, user, user), 2003);
+    assert(c.error.len() > 0);
+}
+
+#[test]
+fn statements_without_a_connection_keep_code_and_message() {
+    let mut c: Conn = disconnected();
+    assert_eq_int(code(exec(&mut c, "SELECT 1", &binds_new(0))), 2013);
+    assert_eq_str(c.error.as_str(), "Lost connection to MySQL server during query");
+    c.error = String.new();
+    let u: User = User { id: 1, name: text("a"), score: 1.0, email: Option.None };
+    assert_eq_int(code(insert(&mut c, &u)), 2013);
+    assert_eq_str(c.error.as_str(), "Lost connection to MySQL server during query");
+    c.error = String.new();
+    match select_min_score(&mut c, 0.0) {
+        Result.Ok(_) => panic("select worked without a connection"),
+        Result.Err(e) => assert_eq_int(e, 2013),
+    }
+    assert_eq_str(c.error.as_str(), "Lost connection to MySQL server during query");
+}

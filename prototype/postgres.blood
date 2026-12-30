@@ -114,10 +114,7 @@ fn bind_f64(p: &Params, i: u64, v: f64) {
 
 // Not copied: v must outlive the execute.
 fn bind_text(p: &Params, i: u64, v: &str) {
-    let mut a: u64 = addr_of(str_ptr(v));
-    // A null pointer means NULL, and an empty String may have one.
-    if v.len() == 0 { a = cell_at(p, i); }
-    set_param(p, i, OID_TEXT, a, v.len() as i32);
+    set_param(p, i, OID_TEXT, addr_of(str_ptr(v)), v.len() as i32);
 }
 
 fn bind_null(p: &Params, i: u64) {

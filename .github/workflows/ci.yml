@@ -17,6 +17,8 @@ jobs:
         run: |
           docker build -t stent-proto prototype
           docker run --rm stent-proto
+      - name: Unit tests
+        run: docker run --rm stent-proto bash unit.sh
       - name: Prototype against MySQL
         run: docker compose -f prototype/compose.yml run --rm check
       - name: Prototype against PostgreSQL

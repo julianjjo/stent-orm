@@ -1,0 +1,142 @@
+// Tests of mysql.blood that need a server. check_mysql.sh runs them with unit.sh.
+// Each one works on its own temporary table, which hides the real `users`.
+
+fn code(r: Result<i32, i32>) -> i32 {
+    match r {
+        Result.Ok(_) => 0,
+        Result.Err(e) => e,
+    }
+}
+
+fn select_code(r: Result<Vec<User>, i32>) -> i32 {
+    match r {
+        Result.Ok(_) => 0,
+        Result.Err(e) => e,
+    }
+}
+
+fn rows(r: Result<Vec<User>, i32>) -> Vec<User> {
+    match r {
+        Result.Ok(v) => v,
+        Result.Err(_) => panic("select failed"),
+    }
+}
+
+fn connected(create: &str) -> Conn {
+    let mut c: Conn = Conn { db: My.mysql_init(as_ptr(0)), error: String.new() };
+    assert_eq_int(connect(&mut c, My.getenv(str_ptr("MYSQL_HOST\0")), My.getenv(str_ptr("MYSQL_USER\0")),
+        My.getenv(str_ptr("MYSQL_PASSWORD\0")), My.getenv(str_ptr("MYSQL_DATABASE\0"))), 0);
+    assert_eq_int(code(exec(&mut c, create, &binds_new(0))), 0);
+    c
+}
+
+fn users_db() -> Conn {
+    connected("CREATE TEMPORARY TABLE users(id BIGINT PRIMARY KEY, name TEXT NOT NULL, score DOUBLE, email TEXT) CHARACTER SET utf8mb4")
+}
+
+fn user(id: i64, name: &str, score: f64) -> User {
+    User { id: id, name: text(name), score: score, email: Option.None }
+}
+
+#[test]
+fn numbers_survive() {
+    let mut c: Conn = users_db();
+    let max: i64 = 9223372036854775807;
+    let min: i64 = -9223372036854775807 - 1;
+    assert_eq_int(code(insert(&mut c, &user(max, "max", 0.1))), 0);
+    assert_eq_int(code(insert(&mut c, &user(min, "min", -1234567.890625))), 0);
+    let v: Vec<User> = rows(select_min_score(&mut c, -2000000.0));
+    assert_eq_usize(v.len(), 2);
+    assert_eq_i64(v[0].id, min);
+    assert_eq_i64(v[1].id, max);
+    assert(v[0].score == -1234567.890625);
+    assert(v[1].score == 0.1);
+}
+
+#[test]
+fn text_survives_with_nul_accents_and_quotes() {
+    let mut c: Conn = users_db();
+    assert_eq_int(code(insert(&mut c, &user(1, "ñ\0🩸'\"\\; DROP TABLE users;--", 1.0))), 0);
+    let v: Vec<User> = rows(select_min_score(&mut c, 0.0));
+    assert_eq_usize(v.len(), 1);
+    assert_eq_str(v[0].name.as_str(), "ñ\0🩸'\"\\; DROP TABLE users;--");
+}
+
+#[test]
+fn a_long_text_does_not_leak_into_the_next_rows() {
+    let mut c: Conn = users_db();
+    let mut long: String = String.new();
+    let mut i: i32 = 0;
+    while i < 10000 {
+        long.push_str("ñ🩸");
+        i = i + 1;
+    }
+    let first: User = User { id: 1, name: text(long.as_str()), score: 1.0, email: Option.Some(text(long.as_str())) };
+    let empty: User = User { id: 2, name: text(""), score: 1.0, email: Option.Some(text("")) };
+    assert_eq_int(code(insert(&mut c, &first)), 0);
+    assert_eq_int(code(insert(&mut c, &empty)), 0);
+    assert_eq_int(code(insert(&mut c, &user(3, "x", 1.0))), 0);
+    let v: Vec<User> = rows(select_min_score(&mut c, 0.0));
+    assert_eq_usize(v.len(), 3);
+    assert(v[0].name.as_str() == long.as_str());
+    assert_eq_usize(v[1].name.len(), 0);
+    match &v[1].email {
+        Option.Some(e) => assert_eq_usize(e.len(), 0),
+        Option.None => panic("empty email came back as NULL"),
+    }
+    assert_eq_str(v[2].name.as_str(), "x");
+    match &v[2].email {
+        Option.Some(_) => panic("NULL email came back as text"),
+        Option.None => {}
+    }
+}
+
+#[test]
+fn select_includes_the_minimum_and_orders_by_id() {
+    // Without a primary key, rows come back in insertion order unless the query sorts them.
+    let mut c: Conn = connected("CREATE TEMPORARY TABLE users(id BIGINT, name TEXT, score DOUBLE, email TEXT)");
+    assert_eq_usize(rows(select_min_score(&mut c, 5.0)).len(), 0);
+    assert_eq_int(code(insert(&mut c, &user(30, "above", 5.5))), 0);
+    assert_eq_int(code(insert(&mut c, &user(20, "equal", 5.0))), 0);
+    assert_eq_int(code(insert(&mut c, &user(10, "below", 4.75))), 0);
+    let v: Vec<User> = rows(select_min_score(&mut c, 5.0));
+    assert_eq_usize(v.len(), 2);
+    assert_eq_i64(v[0].id, 20);
+    assert_eq_i64(v[1].id, 30);
+}
+
+#[test]
+fn the_connection_works_after_an_error() {
+    let mut c: Conn = users_db();
+    assert_eq_int(code(insert(&mut c, &user(1, "first", 1.0))), 0);
+    assert_eq_int(code(insert(&mut c, &user(1, "second", 1.0))), 1062);
+    assert_eq_int(code(insert(&mut c, &user(2, "third", 1.0))), 0);
+    let v: Vec<User> = rows(select_min_score(&mut c, 0.0));
+    assert_eq_usize(v.len(), 2);
+    assert_eq_str(v[0].name.as_str(), "first");
+}
+
+#[test]
+fn too_many_parameters_are_rejected() {
+    let mut c: Conn = users_db();
+    let p: Binds = binds_new(2);
+    bind_i64(&p, 0, 1);
+    bind_i64(&p, 1, 2);
+    assert_eq_int(code(exec(&mut c, "DELETE FROM users WHERE id = ?", &p)), 2034);
+    assert_eq_str(c.error.as_str(), "wrong number of parameters");
+}
+
+#[test]
+fn an_id_that_does_not_fit_is_an_error() {
+    let mut c: Conn = connected("CREATE TEMPORARY TABLE users(id BIGINT UNSIGNED, name TEXT, score DOUBLE, email TEXT)");
+    assert_eq_int(code(exec(&mut c, "INSERT INTO users VALUES (1, 'a', 1, NULL), (18446744073709551615, 'b', 1, NULL)", &binds_new(0))), 0);
+    assert_eq_int(select_code(select_min_score(&mut c, 0.0)), 2032);
+    assert_eq_str(c.error.as_str(), "a column could not be read without losing data");
+}
+
+#[test]
+fn select_reports_a_column_that_does_not_exist() {
+    let mut c: Conn = connected("CREATE TEMPORARY TABLE users(id BIGINT, name TEXT, score DOUBLE)");
+    assert_eq_int(select_code(select_min_score(&mut c, 0.0)), 1054);
+    assert(c.error.len() > 0);
+}
