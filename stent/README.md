@@ -2,7 +2,7 @@
 
 Define your own models, and use them on SQLite, MySQL and PostgreSQL with the same code.
 
-It is early: there is no connection pool, migrations or relations yet.
+It is early: there are no migrations or relations yet.
 
 ## Models
 
@@ -124,6 +124,43 @@ match stent.update(db, &use_it, &unused) {
 Reading the code first and marking it afterwards is not safe, not even in a transaction.
 `otp_race.sh` checks this with eight processes on each database.
 
+## Connection pool
+
+`stent_pool.blood` keeps connections to MySQL or PostgreSQL open to use them again:
+
+```blood
+fn open(db: &mut Postgres) -> Result<i64, DbError> { db.connect("host=db.example.com dbname=app") }
+
+let mut pool: Pool<Postgres> = stent_pool.new(10, stent_postgres.new, open);
+let sold: Result<bool, DbError> = pool.run(&sku, shop.sell_last);
+```
+
+`run` calls any function that gets a `&mut dyn Database`, like `stent.transaction` does, so
+application code does not change. [`example/pooled.blood`](../example/pooled.blood) is a whole
+program.
+
+- **A connection always comes back**, also when the function returns an error, and it comes back
+  clean: without open transactions, locks, temporary tables or changed settings.
+- **A transaction left open is rolled back**, and `run` returns an error even if the function said
+  `Ok`. On MySQL that is only noticed if it was started with `transaction`, and not with SQL.
+- **A dead connection is replaced**: each one is checked before it is used. If it dies while the
+  function runs, that call fails with `Connection`, and the next one gets another. `run` does not
+  try again by itself, because it cannot know what was already saved.
+- This costs some extra round trips to the server per `run`, so put a whole request in one.
+- `take` and `give_back` are for programs that attend to several requests at once in one thread.
+  With `max` connections in use, `take` returns an error, as nobody could give one back while it
+  waits. Never use a connection after `give_back`: Blood compiles it, and it would be another
+  request's.
+
+**It is not safe to share between threads**, and no lock would make it so: the runtime of Blood
+tracks memory in a table that is not safe with several threads, so this is true of the whole ORM.
+To use several cores, run several processes, each with its pool. The server then gets up to `max`
+connections from each one. The pool opens nothing until the first `run`, so it can be made before a
+`fork`, but not used.
+
+SQLite has no pool: opening a file is cheap, and it has a single writer anyway. Keep one connection
+open.
+
 ## Errors
 
 `Duplicate`, `Constraint`, `Conflict` (try again), `Connection`, `Mismatch` (the column does not
@@ -134,7 +171,7 @@ has the text.
 
 Application code receives `db: &mut dyn Database` and never names a database. `Database` is a trait
 with five methods: `dialect`, `execute`, `query`, `transaction` and `message`. Implement it to plug the ORM into a
-framework, add a pool or logging, or fake the database in a test.
+framework, add logging, or fake the database in a test.
 
 [`example/`](../example) shows it: `shop.blood` is the application, `main.blood` runs it on the
 three databases, and `shop_test.blood` tests it with none.
@@ -171,6 +208,8 @@ Found with the compiler pinned in the Dockerfile:
 - **`Result<(), E>`.** `Err` always comes back as the first variant, so operations return a number.
 - **Building a larger program in parallel.** Over some 200 functions, the compiler can lose the
   methods of a `dyn Database`, and the build fails in `llc`. `--no-parallel` avoids it.
+- **Calling the methods of a generic type from another generic function.** The build fails in `llc`,
+  so whatever uses a `Pool` names its driver.
 - **Constants in generic functions.** Depending on the rest of the program, the compiler may not find
   them (`E0801`), so the ORM has none there.
 - **Type errors in an imported module's functions** are only warnings. `test.sh` turns them into

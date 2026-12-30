@@ -1,0 +1,104 @@
+// Keeps connections open to use them again, for any driver that implements Reusable.
+//
+// For one thread only. The memory tracking of Blood's runtime is not safe with several threads, so
+// no lock here would make it safe to share. A server with several processes has a pool in each.
+
+mod stent;
+use stent.{Database, DbError, Reusable, text};
+
+pub struct Pool<C> {
+    idle: Vec<C>,
+    taken: usize,
+    max: usize,
+    create: fn() -> C,
+    open: fn(&mut C) -> Result<i64, DbError>,
+    error: String,
+}
+
+// create is the driver's new, and open connects what it returns. Nothing is opened until it is
+// needed, so a server that forks can make the pool before.
+pub fn new<C: Reusable>(max: usize, create: fn() -> C, open: fn(&mut C) -> Result<i64, DbError>) -> Pool<C> {
+    Pool { idle: Vec.new(), taken: 0, max: max, create: create, open: open, error: String.new() }
+}
+
+// The types of the results are written out because Blood does not infer them in generic code.
+impl<C: Reusable> Pool<C> {
+    // Calls work with a connection, and gives it back whatever the result is.
+    pub fn run<I, T>(&mut self, input: &I, work: fn(&mut dyn Database, &I) -> Result<T, DbError>) -> Result<T, DbError> {
+        let one: Result<C, DbError> = self.take();
+        match one {
+            Result.Ok(c) => {
+                let mut db: C = c;
+                let r: Result<T, DbError> = work(db.database(), input);
+                self.error = text(db.database().message().as_str());
+                let unfinished: bool = db.in_transaction();
+                self.give_back(db);
+                match r {
+                    Result.Ok(v) => {
+                        if unfinished {
+                            self.error = text("rolled back a transaction that was not committed");
+                            return Result.Err(DbError.Other);
+                        }
+                        Result.Ok(v)
+                    }
+                    Result.Err(e) => Result.Err(e),
+                }
+            }
+            Result.Err(e) => Result.Err(e),
+        }
+    }
+
+    // A connection that answers, for when run does not fit. It must be given back once, also after
+    // an error, and not used again: Blood does not notice either mistake.
+    pub fn take(&mut self) -> Result<C, DbError> {
+        // The last one given back is the least likely to have been closed by the server.
+        while self.idle.len() > 0 {
+            match self.idle.pop() {
+                Option.Some(c) => {
+                    let mut old: C = c;
+                    if old.is_alive() { self.taken = self.taken + 1; return Result.Ok(old); }
+                    old.shut();
+                }
+                Option.None => {}
+            }
+        }
+        // With one thread, nobody could give one back while this waits.
+        if self.taken >= self.max {
+            self.error = text("every connection of the pool is in use");
+            return Result.Err(DbError.Connection);
+        }
+        let create: fn() -> C = self.create;
+        let open: fn(&mut C) -> Result<i64, DbError> = self.open;
+        let mut c: C = create();
+        let opened: Result<i64, DbError> = open(&mut c);
+        match opened {
+            Result.Ok(_) => { self.taken = self.taken + 1; Result.Ok(c) }
+            Result.Err(e) => {
+                self.error = text(c.database().message().as_str());
+                c.shut();
+                Result.Err(e)
+            }
+        }
+    }
+
+    // Rolls back what was not committed. Only a connection that could be left like new is kept.
+    pub fn give_back(&mut self, c: C) {
+        let mut back: C = c;
+        if self.taken > 0 { self.taken = self.taken - 1; }
+        let clean: Result<i64, DbError> = back.reset();
+        match clean {
+            Result.Ok(_) => self.idle.push(back),
+            Result.Err(_) => back.shut(),
+        }
+    }
+
+    // Closes the connections that are not in use.
+    pub fn close(&mut self) {
+        while self.idle.len() > 0 {
+            match self.idle.pop() { Option.Some(c) => { let mut old: C = c; old.shut(); } Option.None => {} }
+        }
+    }
+
+    // The text of the last error, also of what run called.
+    pub fn message(&mut self) -> &mut String { &mut self.error }
+}

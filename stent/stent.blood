@@ -40,7 +40,7 @@ pub enum Dialect { Sqlite, Mysql, Postgres }
 pub enum Step { Begin, Commit, Rollback }
 
 // The only thing application code and frameworks need to know about a database.
-// Implement it to plug in a pool, a logger, or a fake for tests.
+// Implement it to plug in a logger, or a fake for tests.
 pub trait Database {
     fn dialect(&self) -> Dialect;
     // Runs one statement and returns how many rows it inserted, matched or deleted.
@@ -51,6 +51,17 @@ pub trait Database {
     fn transaction(&mut self, step: Step) -> Result<i64, DbError>;
     // The text of the last error. The ORM writes its own errors here too.
     fn message(&mut self) -> &mut String;
+}
+
+// What stent_pool needs from a driver, besides Database.
+pub trait Reusable {
+    // Whether the server still answers.
+    fn is_alive(&mut self) -> bool;
+    fn in_transaction(&self) -> bool;
+    // Rolls back, and leaves the connection as if it had just been opened.
+    fn reset(&mut self) -> Result<i64, DbError>;
+    fn shut(&mut self);
+    fn database(&mut self) -> &mut dyn Database;
 }
 
 // ---- Dates and decimals ----
