@@ -1,0 +1,25 @@
+// The example's application code. It only sees `dyn Database`, so it does not know which
+// database it runs on; a web framework's handler would receive the database the same way.
+
+mod stent;
+mod models;
+use stent.{Database, DbError, Query, all, eq, ge};
+use models.{User, UserName, Product, Stock};
+
+pub fn names_with_score(db: &mut dyn Database, min: f64) -> Result<Vec<UserName>, DbError> {
+    let mut q: Query = all();
+    q.filter(ge("score", &min)).order_by("name").limit(10);
+    stent.find(db, &q)
+}
+
+// Sells one unit if there is any left. The database decides, in one statement, so two sales at
+// the same time cannot take the same unit.
+pub fn sell_last(db: &mut dyn Database, sku: &String) -> Result<bool, DbError> {
+    let mut q: Query = all();
+    q.filter(eq("sku", sku)).filter(eq("stock", &1));
+    let sold: Stock = Stock { stock: 0 };
+    match stent.update(db, &sold, &q) {
+        Result.Ok(rows) => Result.Ok(rows == 1),
+        Result.Err(e) => Result.Err(e),
+    }
+}

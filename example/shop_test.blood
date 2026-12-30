@@ -1,0 +1,58 @@
+// The shop's code tested without any database: anything that implements Database will do.
+// Run by prototype/unit.sh, which appends these tests to shop.blood.
+use stent.{Dialect, Value, text};
+
+struct Fake {
+    answer: i64, // rows that execute says it changed
+    fails: bool,
+    sql: String,
+    params: usize,
+    error: String,
+}
+
+impl Database for Fake {
+    fn dialect(&self) -> Dialect { Dialect.Postgres }
+    fn message(&mut self) -> &mut String { &mut self.error }
+    fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> {
+        self.sql = text(sql);
+        self.params = params.len();
+        if self.fails { return Result.Err(DbError.Conflict); }
+        Result.Ok(self.answer)
+    }
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+        self.sql = text(sql);
+        self.params = params.len();
+        let mut row: Vec<Value> = Vec.new();
+        row.push(Value.Int(1));
+        row.push(Value.Text(text("Ana")));
+        let mut rows: Vec<Vec<Value>> = Vec.new();
+        rows.push(row);
+        Result.Ok(rows)
+    }
+}
+
+fn fake(answer: i64, fails: bool) -> Fake {
+    Fake { answer: answer, fails: fails, sql: String.new(), params: 0, error: String.new() }
+}
+
+#[test]
+fn names_come_from_the_query() {
+    let mut db: Fake = fake(0, false);
+    match names_with_score(&mut db as &mut dyn Database, 5.0) {
+        Result.Ok(v) => { assert_eq_usize(v.len(), 1); assert_eq_str(v[0].name.as_str(), "Ana"); }
+        Result.Err(_) => panic("error"),
+    }
+    assert_eq_str(db.sql.as_str(), "SELECT \"id\", \"name\" FROM \"users\" WHERE \"score\" >= $1 ORDER BY \"name\" LIMIT $2");
+    assert_eq_usize(db.params, 2);
+}
+
+#[test]
+fn a_sale_needs_exactly_one_row() {
+    let mut one: Fake = fake(1, false);
+    match sell_last(&mut one as &mut dyn Database, &text("A")) { Result.Ok(b) => assert(b), Result.Err(_) => panic("error") }
+    assert_eq_str(one.sql.as_str(), "UPDATE \"products\" SET \"stock\" = $1 WHERE \"sku\" = $2 AND \"stock\" = $3");
+    let mut none: Fake = fake(0, false);
+    match sell_last(&mut none as &mut dyn Database, &text("A")) { Result.Ok(b) => assert(!b), Result.Err(_) => panic("error") }
+    let mut broken: Fake = fake(1, true);
+    match sell_last(&mut broken as &mut dyn Database, &text("A")) { Result.Ok(_) => panic("sold"), Result.Err(_) => {} }
+}

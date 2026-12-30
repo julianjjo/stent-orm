@@ -1,0 +1,95 @@
+// Tests of stent_mysql.blood, against the server of compose.yml. Run by prototype/unit.sh,
+// which appends them to it.
+mod contract;
+
+fn connected() -> Mysql {
+    let mut db: Mysql = new();
+    match db.connect("mysql", 3306, "stent", "stent", "stent") {
+        Result.Ok(_) => {}
+        Result.Err(_) => { println_str(db.error.as_str()); panic("could not connect") }
+    }
+    db
+}
+
+#[test]
+fn contract_holds() {
+    let mut db: Mysql = connected();
+    contract.run(&mut db as &mut dyn Database);
+    db.close();
+}
+
+fn no_params() -> Vec<Value> { Vec.new() }
+
+fn expect_rows(db: &mut Mysql, sql: &str, name: &str) -> Vec<Vec<Value>> {
+    match db.query(sql, &no_params()) {
+        Result.Ok(v) => { assert_eq_str("ok", name); v }
+        Result.Err(e) => { assert_eq_str(contract.error_name(e), name); Vec.new() }
+    }
+}
+
+fn is_int(v: &Value, want: i64) -> bool { match v { Value.Int(n) => n == want, _ => false } }
+
+#[test]
+fn a_failed_connection_says_why_and_is_not_usable() {
+    let mut db: Mysql = new();
+    match db.connect("mysql", 3306, "stent", "wrong", "stent") {
+        Result.Ok(_) => panic("connected"),
+        Result.Err(e) => assert_eq_str(contract.error_name(e), "connection"),
+    }
+    assert(db.error.len() > 0);
+    expect_rows(&mut db, "SELECT 1", "connection");
+    match db.connect("no-such-host.invalid", 3306, "stent", "stent", "stent") {
+        Result.Ok(_) => panic("connected"),
+        Result.Err(e) => assert_eq_str(contract.error_name(e), "connection"),
+    }
+}
+
+#[test]
+fn every_integer_type_is_read_whole() {
+    let mut db: Mysql = connected();
+    contract.sql(&mut db as &mut dyn Database, "CREATE TEMPORARY TABLE n(a TINYINT, b SMALLINT, c MEDIUMINT, d INT, e BIGINT, f FLOAT, g TEXT, h CHAR(3))");
+    contract.sql(&mut db as &mut dyn Database, "INSERT INTO n VALUES (-128, -32768, -8388608, -2147483648, -9223372036854775808, 0.5, 't', 'c')");
+    let v: Vec<Vec<Value>> = expect_rows(&mut db, "SELECT * FROM n", "ok");
+    let row: &Vec<Value> = &v[0];
+    assert(is_int(&row[0], -128));
+    assert(is_int(&row[1], -32768));
+    assert(is_int(&row[2], -8388608));
+    assert(is_int(&row[3], -2147483648));
+    assert(is_int(&row[4], -9223372036854775807 - 1));
+    match &row[5] { Value.Float(x) => assert(x == 0.5), _ => panic("FLOAT") }
+    match &row[6] { Value.Text(s) => assert_eq_str(s.as_str(), "t"), _ => panic("TEXT") }
+    match &row[7] { Value.Text(s) => assert_eq_str(s.as_str(), "c"), _ => panic("CHAR") }
+    db.close();
+}
+
+#[test]
+fn a_value_that_would_be_changed_is_an_error() {
+    let mut db: Mysql = connected();
+    expect_rows(&mut db, "SELECT CAST(18446744073709551615 AS UNSIGNED)", "mismatch");
+    expect_rows(&mut db, "SELECT x'00'", "mismatch");
+    expect_rows(&mut db, "SELECT NOW()", "mismatch");
+    assert_eq_usize(expect_rows(&mut db, "SELECT 1", "ok").len(), 1);
+    // A statement without rows.
+    assert_eq_usize(expect_rows(&mut db, "DO 0", "ok").len(), 0);
+    db.close();
+}
+
+#[test]
+fn a_long_text_does_not_leak_into_the_next_row() {
+    let mut db: Mysql = connected();
+    let v: Vec<Vec<Value>> = expect_rows(&mut db, "SELECT REPEAT('ñ', 20000) UNION ALL SELECT '' UNION ALL SELECT 'x'", "ok");
+    let a: &Vec<Value> = &v[0]; let b: &Vec<Value> = &v[1]; let c: &Vec<Value> = &v[2];
+    match &a[0] { Value.Text(s) => assert_eq_usize(s.len(), 40000), _ => panic("text") }
+    match &b[0] { Value.Text(s) => assert_eq_usize(s.len(), 0), _ => panic("text") }
+    match &c[0] { Value.Text(s) => assert_eq_str(s.as_str(), "x"), _ => panic("text") }
+    db.close();
+}
+
+#[test]
+fn error_codes_become_common_errors() {
+    assert_eq_str(contract.error_name(common_error(1062)), "duplicate");
+    assert_eq_str(contract.error_name(common_error(1452)), "constraint");
+    assert_eq_str(contract.error_name(common_error(1213)), "conflict");
+    assert_eq_str(contract.error_name(common_error(2006)), "connection");
+    assert_eq_str(contract.error_name(common_error(1064)), "other");
+}

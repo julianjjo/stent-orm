@@ -1,0 +1,75 @@
+// Tests of stent_sqlite.blood. Run by prototype/unit.sh, which appends them to it.
+mod contract;
+
+fn memory() -> Sqlite {
+    let mut db: Sqlite = new();
+    match db.open(":memory:") {
+        Result.Ok(_) => {}
+        Result.Err(_) => panic("could not open :memory:"),
+    }
+    db
+}
+
+#[test]
+fn contract_holds() {
+    let mut db: Sqlite = memory();
+    contract.run(&mut db as &mut dyn Database);
+    // SQLite refuses to close while a statement has not been finalized.
+    assert_eq_int(Sq.sqlite3_close(db.db), 0);
+}
+
+fn no_params() -> Vec<Value> { Vec.new() }
+
+fn expect(r: Result<i64, DbError>, name: &str) {
+    match r {
+        Result.Ok(_) => assert_eq_str("ok", name),
+        Result.Err(e) => assert_eq_str(contract.error_name(e), name),
+    }
+}
+
+#[test]
+fn a_path_that_cannot_be_opened_is_a_connection_error() {
+    let mut db: Sqlite = new();
+    expect(db.open("/no/such/dir/x.db"), "connection");
+    assert(db.error.len() > 0);
+    // And using it afterwards is an error, not a crash.
+    expect(db.execute("SELECT 1", &no_params()), "connection");
+    assert_eq_str(db.error.as_str(), "not connected");
+}
+
+#[test]
+fn a_locked_database_is_a_conflict() {
+    let mut a: Sqlite = new();
+    let mut b: Sqlite = new();
+    expect(a.open("locked.db"), "ok");
+    expect(b.open("locked.db"), "ok");
+    Sq.sqlite3_busy_timeout(b.db, 0);
+    expect(a.execute("BEGIN IMMEDIATE", &no_params()), "ok");
+    expect(b.execute("CREATE TABLE t(a)", &no_params()), "conflict");
+    a.close();
+    b.close();
+}
+
+#[test]
+fn only_one_statement_runs_but_a_final_semicolon_is_fine() {
+    let mut db: Sqlite = memory();
+    expect(db.execute("CREATE TABLE t(a); \n", &no_params()), "ok");
+    expect(db.execute("", &no_params()), "other");
+    expect(db.execute("INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)", &no_params()), "other");
+    match db.query("SELECT a FROM t", &no_params()) { Result.Ok(v) => assert_eq_usize(v.len(), 0), Result.Err(_) => panic("error") }
+    assert_eq_int(Sq.sqlite3_close(db.db), 0);
+}
+
+#[test]
+fn an_error_in_a_later_row_is_not_a_short_result() {
+    let mut db: Sqlite = memory();
+    match db.query("SELECT 1 UNION ALL SELECT abs(-9223372036854775808)", &no_params()) {
+        Result.Ok(_) => panic("accepted"),
+        Result.Err(e) => assert_eq_str(contract.error_name(e), "other"),
+    }
+    match db.query("SELECT x'00'", &no_params()) {
+        Result.Ok(_) => panic("accepted"),
+        Result.Err(e) => assert_eq_str(contract.error_name(e), "mismatch"),
+    }
+    assert_eq_int(Sq.sqlite3_close(db.db), 0);
+}

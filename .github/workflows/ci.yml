@@ -23,3 +23,5 @@ jobs:
         run: docker compose -f prototype/compose.yml run --rm check
       - name: Prototype against PostgreSQL
         run: docker compose -f prototype/compose.yml run --rm check-postgres
+      - name: ORM and its example on the three databases, with minimum coverage
+        run: docker compose -f stent/compose.yml run --build --rm test

@@ -1,0 +1,82 @@
+// Tests of stent_postgres.blood, against the server of compose.yml. Run by prototype/unit.sh,
+// which appends them to it.
+mod contract;
+
+fn connected() -> Postgres {
+    let mut db: Postgres = new();
+    match db.connect("") {
+        Result.Ok(_) => {}
+        Result.Err(_) => { println_str(db.error.as_str()); panic("could not connect") }
+    }
+    db
+}
+
+#[test]
+fn contract_holds() {
+    let mut db: Postgres = connected();
+    contract.run(&mut db as &mut dyn Database);
+    db.close();
+}
+
+fn no_params() -> Vec<Value> { Vec.new() }
+
+fn expect_rows(db: &mut Postgres, sql: &str, name: &str) -> Vec<Vec<Value>> {
+    match db.query(sql, &no_params()) {
+        Result.Ok(v) => { assert_eq_str("ok", name); v }
+        Result.Err(e) => { assert_eq_str(contract.error_name(e), name); Vec.new() }
+    }
+}
+
+fn is_int(v: &Value, want: i64) -> bool { match v { Value.Int(n) => n == want, _ => false } }
+
+#[test]
+fn a_failed_connection_says_why_and_is_not_usable() {
+    let mut db: Postgres = new();
+    match db.connect("password=wrong") {
+        Result.Ok(_) => panic("connected"),
+        Result.Err(e) => assert_eq_str(contract.error_name(e), "connection"),
+    }
+    assert(db.error.len() > 0);
+    expect_rows(&mut db, "SELECT 1", "connection");
+}
+
+#[test]
+fn every_integer_type_is_read_whole() {
+    let mut db: Postgres = connected();
+    let v: Vec<Vec<Value>> = expect_rows(&mut db, "SELECT (-32768)::int2, (-2147483648)::int4, (-9223372036854775808)::int8, 258::int2, 'c'::char(3), 'v'::varchar", "ok");
+    let row: &Vec<Value> = &v[0];
+    assert(is_int(&row[0], -32768));
+    assert(is_int(&row[1], -2147483648));
+    assert(is_int(&row[2], -9223372036854775807 - 1));
+    assert(is_int(&row[3], 258));
+    match &row[4] { Value.Text(s) => assert_eq_str(s.as_str(), "c  "), _ => panic("CHAR") }
+    match &row[5] { Value.Text(s) => assert_eq_str(s.as_str(), "v"), _ => panic("VARCHAR") }
+    db.close();
+}
+
+#[test]
+fn a_type_that_is_not_supported_is_an_error() {
+    let mut db: Postgres = connected();
+    expect_rows(&mut db, "SELECT 1.5::numeric", "mismatch");
+    expect_rows(&mut db, "SELECT now()", "mismatch");
+    assert_eq_usize(expect_rows(&mut db, "SELECT 1", "ok").len(), 1);
+    db.close();
+}
+
+#[test]
+fn a_lost_connection_is_a_connection_error() {
+    let mut db: Postgres = connected();
+    expect_rows(&mut db, "SELECT pg_terminate_backend(pg_backend_pid())", "connection");
+    expect_rows(&mut db, "SELECT 1", "connection");
+    db.close();
+}
+
+#[test]
+fn sqlstates_become_common_errors() {
+    assert_eq_str(contract.error_name(common_error("23505")), "duplicate");
+    assert_eq_str(contract.error_name(common_error("23503")), "constraint");
+    assert_eq_str(contract.error_name(common_error("40P01")), "conflict");
+    assert_eq_str(contract.error_name(common_error("08006")), "connection");
+    assert_eq_str(contract.error_name(common_error("08P01")), "other");
+    assert_eq_str(contract.error_name(common_error("42P01")), "other");
+}

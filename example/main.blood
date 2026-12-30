@@ -1,0 +1,106 @@
+// Runs the shop on the database named by the first argument: sqlite, mysql or postgres.
+// Only this file knows which one it is.
+
+mod stent;
+mod stent_sqlite;
+mod stent_mysql;
+mod stent_postgres;
+mod models;
+mod shop;
+use stent.{Database, DbError, Value, text, all};
+use stent_sqlite.{Sqlite};
+use stent_mysql.{Mysql};
+use stent_postgres.{Postgres};
+use models.{User, Product};
+
+fn report(db: &mut dyn Database, r: Result<i64, DbError>) -> bool {
+    match r {
+        Result.Ok(n) => { print_i64(n); println_str(" row(s)"); true }
+        Result.Err(e) => {
+            // The same error on the three databases; only the text is each one's own.
+            match e {
+                DbError.Duplicate => println_str("duplicate"),
+                DbError.Connection => { print_str("could not connect: "); println_str(db.message().as_str()); }
+                _ => { print_str("error: "); println_str(db.message().as_str()); }
+            }
+            false
+        }
+    }
+}
+
+fn demo(db: &mut dyn Database) {
+    let none: Vec<Value> = Vec.new();
+    // The ORM has no migrations yet. TEMPORARY tables disappear with the connection.
+    let users: Result<i64, DbError> = db.execute("CREATE TEMPORARY TABLE users(id BIGINT PRIMARY KEY, name VARCHAR(100) NOT NULL, score DOUBLE PRECISION NOT NULL, email VARCHAR(100))", &none);
+    if !report(db, users) { return; }
+    let products: Result<i64, DbError> = db.execute("CREATE TEMPORARY TABLE products(sku VARCHAR(20) PRIMARY KEY, price DOUBLE PRECISION NOT NULL, stock BIGINT NOT NULL, weight DOUBLE PRECISION)", &none);
+    if !report(db, products) { return; }
+
+    let ana: User = User { id: 1, name: text("Ana Muñoz"), score: 9.5, email: Option.Some(text("ana@example.com")) };
+    let bob: User = User { id: 2, name: text("Bob"), score: 3.0, email: Option.None };
+    let first: Result<i64, DbError> = stent.insert(db, &ana);
+    report(db, first);
+    let second: Result<i64, DbError> = stent.insert(db, &bob);
+    report(db, second);
+    let again: Result<i64, DbError> = stent.insert(db, &ana);
+    report(db, again);
+
+    let lamp: Product = Product { sku: text("LAMP"), price: 12.5, stock: 1, weight: Option.Some(0.75) };
+    let third: Result<i64, DbError> = stent.insert(db, &lamp);
+    report(db, third);
+
+    match shop.names_with_score(db, 5.0) {
+        Result.Ok(names) => for n in &names { println_str(n.name.as_str()); },
+        Result.Err(_) => println_str(db.message().as_str()),
+    }
+    // One lamp, two buyers.
+    let sku: String = text("LAMP");
+    sell(db, &sku);
+    sell(db, &sku);
+
+    let found: Result<Vec<Product>, DbError> = stent.find(db, &all());
+    match found {
+        Result.Ok(products) => for p in &products {
+            print_str(p.sku.as_str());
+            print_str(" ");
+            print_str(f64_to_string(p.price));
+            print_str(", in stock: ");
+            println_i64(p.stock);
+        },
+        Result.Err(_) => println_str(db.message().as_str()),
+    }
+}
+
+fn sell(db: &mut dyn Database, sku: &String) {
+    match shop.sell_last(db, sku) {
+        Result.Ok(sold) => println_str(if sold { "sold" } else { "none left" }),
+        Result.Err(_) => println_str(db.message().as_str()),
+    }
+}
+
+fn main() -> i32 {
+    let which: &str = args_get(1);
+    if which == "sqlite" {
+        let mut db: Sqlite = stent_sqlite.new();
+        let r: Result<i64, DbError> = db.open(":memory:");
+        if report(&mut db as &mut dyn Database, r) { demo(&mut db as &mut dyn Database); }
+        db.close();
+        return 0;
+    }
+    if which == "mysql" {
+        let mut db: Mysql = stent_mysql.new();
+        let r: Result<i64, DbError> = db.connect("mysql", 3306, "stent", "stent", "stent");
+        if report(&mut db as &mut dyn Database, r) { demo(&mut db as &mut dyn Database); }
+        db.close();
+        return 0;
+    }
+    if which == "postgres" {
+        let mut db: Postgres = stent_postgres.new();
+        let r: Result<i64, DbError> = db.connect(""); // from the PG* environment variables
+        if report(&mut db as &mut dyn Database, r) { demo(&mut db as &mut dyn Database); }
+        db.close();
+        return 0;
+    }
+    println_str("usage: main sqlite|mysql|postgres");
+    1
+}
