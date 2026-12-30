@@ -2,7 +2,7 @@
 // cannot drift apart. A new driver should pass it too.
 
 mod stent;
-use stent.{Step, Date, Timestamp, Decimal, date, parse_timestamp, parse_decimal, Database, DbError, Value, Model, Fields, Query, text, col, opt, all, eq, ne, lt, le, gt, ge, is_null, not_null};
+use stent.{Step, Date, Timestamp, Decimal, date, parse_timestamp, parse_decimal, Database, DbError, Value, Column, Model, Fields, Query, text, col, opt, all, eq, ne, lt, le, gt, ge, is_null, not_null};
 
 struct Item { id: i64, name: String, score: f64, note: Option<String>, order: Option<i32> }
 impl Model for Item {
@@ -178,6 +178,7 @@ pub fn run(db: &mut dyn Database) {
     println_str("mismatches"); mismatches(db);
     println_str("transactions"); transactions(db);
     println_str("kinds"); kinds(db);
+    println_str("memory"); memory(db);
 }
 
 fn table(db: &mut dyn Database) {
@@ -526,4 +527,146 @@ fn kinds(db: &mut dyn Database) {
     let r4: Result<i64, DbError> = stent.insert(db, &scale);
     expect_error(db, r4, "bad query");
     let mut none: Query = all(); none.filter(eq("id", &5)); expect_kinds(db, &none, "");
+}
+
+// ---- Memory ----
+
+bridge "C" Files {
+    fn fopen(path: *const u8, mode: *const u8) -> *mut u8;
+    fn fgetc(f: *mut u8) -> i32;
+    fn fclose(f: *mut u8) -> i32;
+}
+
+// How much memory the process has, in pages of 4 KiB.
+fn pages() -> i64 {
+    let path: &str = "/proc/self/statm\0";
+    let mode: &str = "r\0";
+    let f: *mut u8 = Files.fopen(@unsafe { path as *const u8 }, @unsafe { mode as *const u8 });
+    // The first number is addresses, and the second is memory.
+    while Files.fgetc(f) != 32 {}
+    let mut n: i64 = 0;
+    let mut c: i32 = Files.fgetc(f);
+    while c != 32 { n = n * 10 + (c - 48) as i64; c = Files.fgetc(f); }
+    Files.fclose(f);
+    assert(n > 0);
+    n
+}
+
+// A column type of the application, that holds memory.
+struct Label { words: String }
+impl Column for Label {
+    fn save(&self) -> Value { Value.Text(text(self.words.as_str())) }
+    fn load(&self, v: &Value, ok: &mut bool) -> Label {
+        match v { Value.Text(s) => Label { words: text(s.as_str()) }, _ => { *ok = false; Label { words: String.new() } } }
+    }
+    fn release(&self) { self.words.release(); }
+}
+struct Labelled { name: Label }
+impl Model for Labelled {
+    fn table(&self) -> &str { "items" }
+    fn map(&self, f: &mut Fields) -> Labelled { Labelled { name: col(f, "name", &self.name) } }
+}
+
+// A variable of the program that takes the place of memory that was freed. Blood stops the
+// program with "stale reference" here if stent freed something that it should have kept.
+struct Bystander { a: i64, b: Option<String>, c: String, d: i64, e: i64 }
+fn touch(a: &i64, b: &Option<String>, c: &String, e: &i64) -> i64 {
+    *a + *e + c.len() as i64 + match b { Option.Some(s) => s.len() as i64, Option.None => 0 }
+}
+fn bystander(i: i64) {
+    let v: Bystander = Bystander { a: i, b: Option.Some(text("abc")), c: text("de"), d: 0, e: 1 };
+    assert_eq_i64(touch(&v.a, &v.b, &v.c, &v.e), i + 6);
+}
+
+// Without to_text, whose memory is the test's to free.
+fn check_rows(rows: &Vec<Kind>) {
+    let day: Date = on_day(2024, 2, 29);
+    assert_eq_usize(rows.len(), 20);
+    // get makes Blood remember where the list is.
+    match rows.get(0) { Option.Some(k) => assert_eq_i64(k.id, 0), Option.None => panic("no rows") }
+    for k in rows {
+        assert(k.on && k.price.units == 105 && k.price.scale == 1);
+        assert(k.born.days == day.days && k.seen.micros == day.days as i64 * 86400000000 + 36000000000);
+        assert(k.data.len() == 300 && k.data[0] == 0u8 && k.data[299] == 43u8);
+        match &k.data2 { Option.Some(b) => assert_eq_usize(b.len(), 3), Option.None => panic("no data2") }
+    }
+}
+
+// What a program does in a request: rows, single values, plain SQL, errors and transactions.
+fn one_request(db: &mut dyn Database, i: i64) {
+    let r: Result<Vec<Kind>, DbError> = stent.find(db, &all());
+    match r {
+        Result.Ok(v) => { let mut rows: Vec<Kind> = v; check_rows(&rows); stent.free_rows(&mut rows); assert_eq_usize(rows.len(), 0); }
+        Result.Err(_) => panic("find failed"),
+    }
+    let mut q: Query = all();
+    q.filter(eq("name", &text("Ñandú"))).order_by("id");
+    let mut found: Vec<Item> = items(db, &q);
+    q.clear();
+    assert_eq_usize(found.len(), 1);
+    assert_eq_str(found[0].name.as_str(), "Ñandú");
+    match &found[0].note { Option.Some(n) => assert_eq_str(n.as_str(), "a note"), Option.None => panic("no note") }
+    // The error must outlive the rows, and the rows the error.
+    let twice: Result<i64, DbError> = stent.insert(db, &found[0]);
+    expect_error(db, twice, "duplicate");
+    let why: String = text(db.message().as_str());
+    stent.free_rows(&mut found);
+    bystander(i);
+    assert_eq_str(db.message().as_str(), why.as_str());
+    let own: Result<Vec<Labelled>, DbError> = stent.find(db, &all());
+    match own {
+        Result.Ok(l) => { let mut labels: Vec<Labelled> = l; assert_eq_str(labels[0].name.words.as_str(), "Ñandú"); stent.free_rows(&mut labels); }
+        Result.Err(_) => panic("find failed"),
+    }
+    let wrong: Result<Vec<WrongType>, DbError> = stent.find(db, &all());
+    expect_error(db, found_rows(wrong), "mismatch");
+    let answer: Result<Vec<Vec<Value>>, DbError> = db.query("SELECT id, name, note FROM items", &no_params());
+    match answer {
+        Result.Ok(t) => {
+            let mut rows: Vec<Vec<Value>> = t;
+            match rows.get(0) { Option.Some(row) => assert_eq_usize(row.len(), 3), Option.None => panic("no rows") }
+            match rows[0].get(0) { Option.Some(v) => { match v { Value.Int(n) => assert_eq_i64(n, 7), _ => panic("not a number") } } Option.None => panic("no cells") }
+            match &rows[0][1] { Value.Text(s) => assert_eq_str(s.as_str(), "Ñandú"), _ => panic("not a text") }
+            stent.free_table(&mut rows);
+        }
+        Result.Err(_) => panic("query failed"),
+    }
+    let undone: Result<i64, DbError> = stent.transaction(db, &7, careless);
+    expect_error(db, undone, "duplicate");
+}
+fn found_rows(r: Result<Vec<WrongType>, DbError>) -> Result<i64, DbError> { found(r) }
+
+fn requests(db: &mut dyn Database, from: i64, to: i64) {
+    let mut i: i64 = from;
+    while i < to {
+        stent.enter();
+        one_request(db, i);
+        stent.leave();
+        bystander(i);
+        i = i + 1;
+    }
+}
+
+// A server runs for months, so what a request takes must not add up.
+fn memory(db: &mut dyn Database) {
+    table(db);
+    let mut one: Item = item(7, "Ñandú", 1.0);
+    one.note = Option.Some(text("a note"));
+    add(db, &one);
+    sql(db, "DELETE FROM kinds");
+    let mut i: i64 = 0;
+    while i < 20 {
+        let mut k: Kind = kind(i, true, "10.50", on_day(2024, 2, 29), "2024-02-29 10:00:00", bytes(300));
+        k.data2 = Option.Some(bytes(3));
+        add_kind(db, &k);
+        i = i + 1;
+    }
+    requests(db, 0, 100);
+    let before: i64 = pages();
+    requests(db, 100, 600);
+    let grown: i64 = (pages() - before) * 4;
+    print_str("  500 requests: "); print_i64(grown); println_str(" KiB more");
+    // Not 0, because Blood never frees the variables of the test itself. When stent did not free
+    // its memory either, it was more than 50000.
+    assert(grown < 2000);
 }

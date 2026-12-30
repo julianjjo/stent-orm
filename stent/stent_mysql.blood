@@ -3,7 +3,7 @@
 // fail if the installed header disagrees.
 
 mod stent;
-use stent.{Step, Tls, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release,
+use stent.{Step, Tls, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, c_alloc, release, enter, leave, free_buffer, free_table, free_text, settle_list, view, set_text, the_same,
     parse_decimal, parse_date, parse_timestamp, value_text, all_fit, write_str, write_bytes, read_bytes, bytes_len};
 
 bridge "C" My {
@@ -90,7 +90,7 @@ pub fn new() -> Mysql { Mysql { db: as_ptr(0), error: String.new(), open: false,
 struct Binds { addr: u64, n: u64 }
 
 // extra is the room for the bytes of every Value.Bytes, at the end.
-fn binds_new(n: u64, extra: u64) -> Binds { Binds { addr: alloc(n * (BIND_SIZE + CELL_SIZE) + extra), n: n } }
+fn binds_new(n: u64, extra: u64) -> Binds { Binds { addr: c_alloc(n * (BIND_SIZE + CELL_SIZE) + extra), n: n } }
 fn bind_at(b: &Binds, i: u64) -> u64 { b.addr + i * BIND_SIZE }
 fn cell_at(b: &Binds, i: u64) -> u64 { b.addr + b.n * BIND_SIZE + i * CELL_SIZE }
 
@@ -115,7 +115,7 @@ fn bind_value(b: &Binds, i: u64, v: &Value, free: u64) {
         Value.Decimal(_, _) => bind_text(b, i, TYPE_NEWDECIMAL, v),
         Value.Int(n) => { ptr_write_i64(cell, n); set_bind(b, i, TYPE_LONGLONG, cell, 8); }
         Value.Float(x) => { ptr_write_f64(cell, x); set_bind(b, i, TYPE_DOUBLE, cell, 8); }
-        Value.Text(s) => set_bind(b, i, TYPE_STRING, addr_of(str_ptr(s.as_str())), s.len() as u64),
+        Value.Text(s) => set_bind(b, i, TYPE_STRING, addr_of(str_ptr(view(&s))), s.len() as u64),
         // MySQL converts it to the type of the column, and only once per statement.
         _ => bind_text(b, i, TYPE_STRING, v),
     }
@@ -123,8 +123,9 @@ fn bind_value(b: &Binds, i: u64, v: &Value, free: u64) {
 
 fn bind_text(b: &Binds, i: u64, kind: i32, v: &Value) {
     let s: String = value_text(v);
-    write_str(cell_at(b, i), s.as_str());
+    write_str(cell_at(b, i), view(&s));
     set_bind(b, i, kind, cell_at(b, i), s.len() as u64);
+    free_buffer(&s);
 }
 
 // Result column. Numbers go to the cell. The rest is asked for as text and gets no buffer: fetch
@@ -177,11 +178,13 @@ impl Mysql {
             Tls.Encrypted => {}
             Tls.Verified(ca) => {
                 mode = SSL_VERIFY_IDENTITY;
-                let path: String = c_text(ca.as_str());
-                if My.mysql_options(self.db, OPT_SSL_CA, str_ptr(path.as_str())) != 0 { return false; }
+                let mut path: String = c_text(view(&ca));
+                let rc: i32 = My.mysql_options(self.db, OPT_SSL_CA, str_ptr(view(&path)));
+                free_text(&mut path);
+                if rc != 0 { return false; }
             }
         }
-        let cell: u64 = alloc(4);
+        let cell: u64 = c_alloc(4);
         if cell == 0 { return false; }
         ptr_write_i32(cell, mode);
         let p: *mut u8 = as_ptr(cell);
@@ -195,31 +198,41 @@ impl Mysql {
     }
 
     pub fn connect(&mut self, host: &str, port: i32, user: &str, password: &str, database: &str) -> Result<i64, DbError> {
+        enter();
+        let r: Result<i64, DbError> = self.connect_in(host, port, user, password, database);
+        leave();
+        r
+    }
+
+    fn connect_in(&mut self, host: &str, port: i32, user: &str, password: &str, database: &str) -> Result<i64, DbError> {
         self.close();
-        let h: String = c_text(host);
-        let u: String = c_text(user);
-        let p: String = c_text(password);
-        let d: String = c_text(database);
-        let utf8: String = c_text("utf8mb4");
         self.db = My.mysql_init(as_ptr(0));
         if is_zero(self.db) { return Result.Err(self.refuse(DbError.Other, "out of memory")); }
         if !self.use_tls() {
             self.close();
             return Result.Err(self.refuse(DbError.Connection, "the client library cannot require TLS"));
         }
-        let ok: *mut u8 = My.mysql_real_connect(self.db, str_ptr(h.as_str()), str_ptr(u.as_str()),
-            str_ptr(p.as_str()), str_ptr(d.as_str()), port as u32, @unsafe { 0 as *const u8 }, CLIENT_FOUND_ROWS);
+        let mut h: String = c_text(host);
+        let mut u: String = c_text(user);
+        let mut p: String = c_text(password);
+        let mut d: String = c_text(database);
+        let ok: *mut u8 = My.mysql_real_connect(self.db, str_ptr(view(&h)), str_ptr(view(&u)),
+            str_ptr(view(&p)), str_ptr(view(&d)), port as u32, @unsafe { 0 as *const u8 }, CLIENT_FOUND_ROWS);
+        free_text(&mut h);
+        free_text(&mut u);
+        free_text(&mut p);
+        free_text(&mut d);
         if !is_zero(ok) {
             if !self.is_protected() {
                 self.close();
                 return Result.Err(self.refuse(DbError.Connection, "the connection is not encrypted"));
             }
-            if My.mysql_set_character_set(self.db, str_ptr(utf8.as_str())) == 0 {
+            if My.mysql_set_character_set(self.db, @unsafe { "utf8mb4\0" as *const u8 }) == 0 {
                 // TIMESTAMP columns and NOW() are in the time zone of the session.
                 match self.plain("SET time_zone = '+00:00'") { Result.Ok(_) => { return Result.Ok(0); } Result.Err(_) => {} }
             }
         }
-        self.error = c_str(My.mysql_error(self.db));
+        set_text(&mut self.error, c_str(My.mysql_error(self.db)));
         let e: DbError = common_error(My.mysql_errno(self.db) as i32);
         self.close();
         Result.Err(e)
@@ -233,13 +246,13 @@ impl Mysql {
     }
 
     fn refuse(&mut self, e: DbError, msg: &str) -> DbError {
-        self.error = text(msg);
+        set_text(&mut self.error, text(msg));
         e
     }
 
     // Saves the statement's error and closes it, which would clear the error in the client.
     fn failed(&mut self, st: *mut u8) -> DbError {
-        self.error = c_str(My.mysql_stmt_error(st));
+        set_text(&mut self.error, c_str(My.mysql_stmt_error(st)));
         let code: i32 = My.mysql_stmt_errno(st) as i32;
         My.mysql_stmt_close(st);
         self.note(code)
@@ -256,7 +269,7 @@ impl Mysql {
     fn plain(&mut self, sql: &str) -> Result<i64, DbError> {
         if is_zero(self.db) { return Result.Err(self.refuse(DbError.Connection, "not connected")); }
         if My.mysql_real_query(self.db, str_ptr(sql), sql.len() as u64) == 0 { return Result.Ok(0); }
-        self.error = c_str(My.mysql_error(self.db));
+        set_text(&mut self.error, c_str(My.mysql_error(self.db)));
         let code: i32 = My.mysql_errno(self.db) as i32;
         Result.Err(self.note(code))
     }
@@ -298,47 +311,55 @@ impl Mysql {
         Result.Ok(st)
     }
 
+    fn read_row(&mut self, st: *mut u8, b: &Binds) -> Result<Vec<Value>, DbError> {
+        let mut row: Vec<Value> = Vec.new();
+        let mut i: u64 = 0;
+        while i < b.n {
+            let cell: u64 = cell_at(b, i);
+            let kind: i32 = ptr_read_i32(cell + CELL_TYPE);
+            if ptr_read_u8(cell + CELL_IS_NULL) != 0 { row.push(Value.Null); }
+            else if kind != TYPE_LONGLONG && kind != TYPE_DOUBLE {
+                let mut v: Value = Value.Null;
+                if !read_long(st, i, ptr_read_u64(cell + 8), kind, &mut v) {
+                    return Result.Err(self.refuse(DbError.Other, "could not read a text or binary column"));
+                }
+                // Such as 0000-00-00, or a decimal with more digits than a Decimal can have.
+                match &v {
+                    Value.Null => {
+                        return Result.Err(self.refuse(DbError.Mismatch, "a date or decimal is out of range"));
+                    }
+                    _ => {}
+                }
+                row.push(v);
+            }
+            // Text is always "truncated" here; a number that does not fit is a real loss.
+            else if ptr_read_u8(cell + CELL_ERROR) != 0 {
+                return Result.Err(self.refuse(DbError.Mismatch, "a number does not fit in 64 bits"));
+            }
+            else if kind == TYPE_DOUBLE { row.push(Value.Float(ptr_read_f64(cell))); }
+            else { row.push(Value.Int(ptr_read_i64(cell))); }
+            i = i + 1;
+        }
+        Result.Ok(row)
+    }
+
     // Reads every row of a statement whose columns are bound to b. Closes st if it fails.
     fn read_rows(&mut self, st: *mut u8, b: &Binds) -> Result<Vec<Vec<Value>>, DbError> {
         let mut out: Vec<Vec<Value>> = Vec.new();
         if My.mysql_stmt_bind_result(st, as_ptr(b.addr)) != 0 { return Result.Err(self.failed(st)); }
         let mut rc: i32 = My.mysql_stmt_fetch(st);
         while rc == 0 || rc == MYSQL_DATA_TRUNCATED {
-            let mut row: Vec<Value> = Vec.new();
-            let mut i: u64 = 0;
-            while i < b.n {
-                let cell: u64 = cell_at(b, i);
-                let kind: i32 = ptr_read_i32(cell + CELL_TYPE);
-                if ptr_read_u8(cell + CELL_IS_NULL) != 0 { row.push(Value.Null); }
-                else if kind != TYPE_LONGLONG && kind != TYPE_DOUBLE {
-                    let mut v: Value = Value.Null;
-                    if !read_long(st, i, ptr_read_u64(cell + 8), kind, &mut v) {
-                        My.mysql_stmt_close(st);
-                        return Result.Err(self.refuse(DbError.Other, "could not read a text or binary column"));
-                    }
-                    // Such as 0000-00-00, or a decimal with more digits than a Decimal can have.
-                    match &v {
-                        Value.Null => {
-                            My.mysql_stmt_close(st);
-                            return Result.Err(self.refuse(DbError.Mismatch, "a date or decimal is out of range"));
-                        }
-                        _ => {}
-                    }
-                    row.push(v);
-                }
-                // Text is always "truncated" here; a number that does not fit is a real loss.
-                else if ptr_read_u8(cell + CELL_ERROR) != 0 {
-                    My.mysql_stmt_close(st);
-                    return Result.Err(self.refuse(DbError.Mismatch, "a number does not fit in 64 bits"));
-                }
-                else if kind == TYPE_DOUBLE { row.push(Value.Float(ptr_read_f64(cell))); }
-                else { row.push(Value.Int(ptr_read_i64(cell))); }
-                i = i + 1;
+            enter();
+            let read: Result<Vec<Value>, DbError> = self.read_row(st, b);
+            leave();
+            match read {
+                Result.Ok(row) => { let mut r: Vec<Value> = row; settle_list(&mut r); out.push(r); }
+                Result.Err(e) => { My.mysql_stmt_close(st); free_table(&mut out); return Result.Err(e); }
             }
-            out.push(row);
             rc = My.mysql_stmt_fetch(st);
         }
-        if rc != MYSQL_NO_DATA { return Result.Err(self.failed(st)); }
+        if rc != MYSQL_NO_DATA { free_table(&mut out); return Result.Err(self.failed(st)); }
+        settle_list(&mut out);
         Result.Ok(out)
     }
 }
@@ -346,7 +367,7 @@ impl Mysql {
 // Reads column i of the current row, of n bytes, to v. False if the client could not, and
 // Value.Null if the bytes are not a value of that kind.
 fn read_long(st: *mut u8, i: u64, n: u64, kind: i32, v: &mut Value) -> bool {
-    let buf: u64 = alloc(n);
+    let buf: u64 = c_alloc(n);
     let one: Binds = binds_new(1, 0);
     let mut ok: bool = false;
     if buf != 0 && one.addr != 0 {
@@ -362,17 +383,18 @@ fn read_long(st: *mut u8, i: u64, n: u64, kind: i32, v: &mut Value) -> bool {
 
 fn from_bytes(p: *const u8, n: usize, kind: i32) -> Value {
     if kind == TYPE_BLOB { return Value.Bytes(read_bytes(p, n)); }
-    let s: String = copy_str(p, n);
-    if kind == TYPE_NEWDECIMAL {
-        return match parse_decimal(s.as_str()) { Option.Some(d) => Value.Decimal(d.units, d.scale), Option.None => Value.Null };
-    }
-    if kind == TYPE_DATE {
-        return match parse_date(s.as_str()) { Option.Some(d) => Value.Date(d.days), Option.None => Value.Null };
-    }
-    if kind == TYPE_DATETIME {
-        return match parse_timestamp(s.as_str()) { Option.Some(t) => Value.Timestamp(t.micros), Option.None => Value.Null };
-    }
-    Value.Text(s)
+    let mut s: String = copy_str(p, n);
+    let v: Value = if kind == TYPE_NEWDECIMAL {
+        match parse_decimal(view(&s)) { Option.Some(d) => Value.Decimal(d.units, d.scale), Option.None => Value.Null }
+    } else if kind == TYPE_DATE {
+        match parse_date(view(&s)) { Option.Some(d) => Value.Date(d.days), Option.None => Value.Null }
+    } else if kind == TYPE_DATETIME {
+        match parse_timestamp(view(&s)) { Option.Some(t) => Value.Timestamp(t.micros), Option.None => Value.Null }
+    } else {
+        return Value.Text(s);
+    };
+    free_text(&mut s);
+    v
 }
 
 // Binds the result columns of st to b by their type. False if one is not supported.
@@ -395,9 +417,30 @@ fn bind_columns(st: *mut u8, b: &Binds) -> bool {
 
 impl Database for Mysql {
     fn dialect(&self) -> Dialect { Dialect.Mysql }
-    fn message(&mut self) -> &mut String { &mut self.error }
+    fn message(&mut self) -> &mut String { the_same(&mut self.error) }
 
     fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> {
+        enter();
+        let r: Result<i64, DbError> = self.execute_in(sql, params);
+        leave();
+        r
+    }
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+        enter();
+        let r: Result<i64, DbError> = self.transaction_in(step);
+        leave();
+        r
+    }
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+        enter();
+        let r: Result<Vec<Vec<Value>>, DbError> = self.query_in(sql, params);
+        leave();
+        r
+    }
+}
+
+impl Mysql {
+    fn execute_in(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> {
         let st: *mut u8 = match self.start(sql, params) {
             Result.Ok(s) => s,
             Result.Err(e) => { return Result.Err(e); }
@@ -409,7 +452,7 @@ impl Database for Mysql {
         Result.Ok(n)
     }
 
-    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+    fn transaction_in(&mut self, step: Step) -> Result<i64, DbError> {
         let sql: &str = match step {
             Step.Begin => {
                 // MySQL would commit the first transaction.
@@ -433,7 +476,7 @@ impl Database for Mysql {
         }
     }
 
-    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+    fn query_in(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
         let st: *mut u8 = match self.start(sql, params) {
             Result.Ok(s) => s,
             Result.Err(e) => { return Result.Err(e); }
@@ -473,9 +516,8 @@ impl stent.Reusable for Mysql {
     // ones that connect made.
     fn reset(&mut self) -> Result<i64, DbError> {
         if is_zero(self.db) { return Result.Err(self.refuse(DbError.Connection, "not connected")); }
-        let utf8: String = c_text("utf8mb4");
-        if My.mysql_reset_connection(self.db) != 0 || My.mysql_set_character_set(self.db, str_ptr(utf8.as_str())) != 0 {
-            self.error = c_str(My.mysql_error(self.db));
+        if My.mysql_reset_connection(self.db) != 0 || My.mysql_set_character_set(self.db, @unsafe { "utf8mb4\0" as *const u8 }) != 0 {
+            set_text(&mut self.error, c_str(My.mysql_error(self.db)));
             return Result.Err(DbError.Connection);
         }
         self.open = false;

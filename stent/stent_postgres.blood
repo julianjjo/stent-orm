@@ -2,7 +2,7 @@
 // binary format, so that nothing is lost by printing and parsing it. Its numbers are big-endian.
 
 mod stent;
-use stent.{Step, Tls, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release,
+use stent.{Step, Tls, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, c_alloc, release, enter, leave, free_buffer, free_table, free_text, settle_list, view, set_text, the_same,
     parse_decimal, value_text, fits, all_fit, write_str, write_bytes, read_bytes, bytes_len};
 
 bridge "C" Pq {
@@ -67,7 +67,7 @@ pub fn new() -> Postgres { Postgres { db: as_ptr(0), error: String.new(), tls: T
 // Value.Bytes, which is the extra.
 struct Params { addr: u64, n: u64 }
 
-fn params_new(n: u64, extra: u64) -> Params { Params { addr: alloc(n * 44 + extra), n: n } }
+fn params_new(n: u64, extra: u64) -> Params { Params { addr: c_alloc(n * 44 + extra), n: n } }
 fn cell_at(p: &Params, i: u64) -> u64 { p.addr + p.n * 8 + i * 24 }
 
 fn set_param(p: &Params, i: u64, oid: i32, value: u64, len: i32) {
@@ -104,13 +104,14 @@ fn bind_value(p: &Params, i: u64, v: &Value, free: u64) {
         // The only one sent as text, which for a decimal is just as exact.
         Value.Decimal(_, _) => {
             let s: String = value_text(v);
-            write_str(cell, s.as_str());
+            write_str(cell, view(&s));
+            free_buffer(&s);
             set_param(p, i, OID_NUMERIC, cell, 0);
             ptr_write_i32(p.addr + p.n * 40 + i * 4, TEXT);
         }
         Value.Int(n) => { ptr_write_i64(cell, n); swap(cell); set_param(p, i, OID_INT8, cell, 8); }
         Value.Float(x) => { ptr_write_f64(cell, x); swap(cell); set_param(p, i, OID_FLOAT8, cell, 8); }
-        Value.Text(s) => set_param(p, i, OID_TEXT, addr_of(str_ptr(s.as_str())), s.len() as i32),
+        Value.Text(s) => set_param(p, i, OID_TEXT, addr_of(str_ptr(view(&s))), s.len() as i32),
     }
 }
 
@@ -142,20 +143,21 @@ fn read_numeric(at: u64) -> Value {
     let weight: i64 = read_int(at + 2, 2);
     let sign: i64 = read_int(at + 4, 2);
     if sign != 0 && sign != 16384 { return Value.Null; }
-    let mut s: String = text(if sign == 0 { "" } else { "-" });
+    let mut s: String = String.new();
+    if sign != 0 { s.push('-'); }
     let mut w: i64 = if weight > 0 { weight } else { 0 };
     let last: i64 = weight - count + 1;
     while w >= 0 || w >= last {
         if w == -1 { s.push('.'); }
         let i: i64 = weight - w;
         let digit: i64 = if i >= 0 && i < count { read_int(at + 8 + (i * 2) as u64, 2) } else { 0 };
-        let four: String = text(i64_to_string(10000 + digit));
-        let b: &[u8] = four.as_str().as_bytes();
-        let mut k: usize = 1;
-        while k < 5 { s.push(b[k] as char); k = k + 1; }
+        let mut unit: i64 = 1000;
+        while unit > 0 { s.push((digit / unit % 10 + 48) as u8 as char); unit = unit / 10; }
         w = w - 1;
     }
-    match parse_decimal(s.as_str()) { Option.Some(d) => Value.Decimal(d.units, d.scale), Option.None => Value.Null }
+    let v: Value = match parse_decimal(view(&s)) { Option.Some(d) => Value.Decimal(d.units, d.scale), Option.None => Value.Null };
+    free_buffer(&s);
+    v
 }
 
 // Null for a value out of range, such as infinity.
@@ -221,13 +223,20 @@ impl Postgres {
     // conninfo is libpq's, such as "host=localhost dbname=app" or a postgresql:// address. What it
     // leaves out comes from the PG* environment variables.
     pub fn connect(&mut self, conninfo: &str) -> Result<i64, DbError> {
+        enter();
+        let r: Result<i64, DbError> = self.connect_in(conninfo);
+        leave();
+        r
+    }
+
+    fn connect_in(&mut self, conninfo: &str) -> Result<i64, DbError> {
         self.close();
         // Names and values, each list with a zero at the end. libpq reads conninfo from dbname, and
         // what comes after replaces what it says, so it cannot undo set_tls.
-        let list: u64 = alloc(96);
+        let list: u64 = c_alloc(96);
         if list == 0 { return Result.Err(self.refuse(DbError.Other, "out of memory")); }
-        let info: String = c_text(conninfo);
-        set_option(list, 0, "dbname\0", info.as_str());
+        let mut info: String = c_text(conninfo);
+        set_option(list, 0, "dbname\0", view(&info));
         set_option(list, 1, "client_encoding\0", "UTF8\0");
         let mut required: bool = true;
         let mut ca: String = String.new();
@@ -238,17 +247,20 @@ impl Postgres {
                 // libpq takes an empty value as not given, and would use another file.
                 if path.len() == 0 {
                     release(list);
+                    free_text(&mut info);
                     return Result.Err(self.refuse(DbError.Connection, "Tls.Verified needs a CA file"));
                 }
-                ca = c_text(path.as_str());
+                ca = c_text(view(&path));
                 set_option(list, 2, "sslmode\0", "verify-full\0");
-                set_option(list, 4, "sslrootcert\0", ca.as_str());
+                set_option(list, 4, "sslrootcert\0", view(&ca));
             }
         }
         // With Kerberos, libpq would use its encryption instead, which sslmode says nothing about.
         if required { set_option(list, 3, "gssencmode\0", "disable\0"); }
         self.db = Pq.PQconnectdbParams(as_ptr(list), as_ptr(list + 48), 1);
         release(list);
+        free_text(&mut info);
+        free_text(&mut ca);
         if Pq.PQstatus(self.db) == 0 {
             // libpq ignores sslmode on a Unix socket.
             if required && Pq.PQsslInUse(self.db) == 0 {
@@ -259,7 +271,7 @@ impl Postgres {
             let none: Vec<Value> = Vec.new();
             return self.execute("SET TIME ZONE 'UTC'", &none);
         }
-        self.error = c_str(Pq.PQerrorMessage(self.db));
+        set_text(&mut self.error, c_str(Pq.PQerrorMessage(self.db)));
         self.close();
         Result.Err(DbError.Connection)
     }
@@ -270,7 +282,7 @@ impl Postgres {
     }
 
     fn refuse(&mut self, e: DbError, msg: &str) -> DbError {
-        self.error = text(msg);
+        set_text(&mut self.error, text(msg));
         e
     }
 
@@ -289,26 +301,50 @@ impl Postgres {
             free = free + bytes_len(v);
             i = i + 1;
         }
-        let sql_nul: String = c_text(sql);
-        let res: *mut u8 = Pq.PQexecParams(self.db, str_ptr(sql_nul.as_str()), p.n as i32,
+        let mut sql_nul: String = c_text(sql);
+        let res: *mut u8 = Pq.PQexecParams(self.db, str_ptr(view(&sql_nul)), p.n as i32,
             as_ptr(p.addr + p.n * 32), as_ptr(p.addr), as_ptr(p.addr + p.n * 36),
             as_ptr(p.addr + p.n * 40), BINARY);
         release(p.addr);
+        free_text(&mut sql_nul);
         let status: i32 = Pq.PQresultStatus(res);
         if status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK { return Result.Ok(res); }
-        let state: String = c_str(Pq.PQresultErrorField(res, DIAG_SQLSTATE));
-        self.error = c_str(Pq.PQresultErrorField(res, DIAG_MESSAGE));
-        if self.error.len() == 0 { self.error = c_str(Pq.PQerrorMessage(self.db)); }
+        let mut state: String = c_str(Pq.PQresultErrorField(res, DIAG_SQLSTATE));
+        set_text(&mut self.error, c_str(Pq.PQresultErrorField(res, DIAG_MESSAGE)));
+        if self.error.len() == 0 { set_text(&mut self.error, c_str(Pq.PQerrorMessage(self.db))); }
         Pq.PQclear(res);
-        Result.Err(common_error(state.as_str()))
+        let e: DbError = common_error(view(&state));
+        free_text(&mut state);
+        Result.Err(e)
     }
 }
 
 impl Database for Postgres {
     fn dialect(&self) -> Dialect { Dialect.Postgres }
-    fn message(&mut self) -> &mut String { &mut self.error }
+    fn message(&mut self) -> &mut String { the_same(&mut self.error) }
 
     fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> {
+        enter();
+        let r: Result<i64, DbError> = self.execute_in(sql, params);
+        leave();
+        r
+    }
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+        enter();
+        let r: Result<i64, DbError> = self.transaction_in(step);
+        leave();
+        r
+    }
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+        enter();
+        let r: Result<Vec<Vec<Value>>, DbError> = self.query_in(sql, params);
+        leave();
+        r
+    }
+}
+
+impl Postgres {
+    fn execute_in(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> {
         let res: *mut u8 = match self.start(sql, params) {
             Result.Ok(r) => r,
             Result.Err(e) => { return Result.Err(e); }
@@ -316,14 +352,15 @@ impl Database for Postgres {
         // Empty for statements that do not count rows, and the rows returned for a SELECT.
         let mut n: i64 = 0;
         if Pq.PQresultStatus(res) == PGRES_COMMAND_OK {
-            let count: String = c_str(Pq.PQcmdTuples(res));
-            n = parse_count(count.as_str());
+            let mut count: String = c_str(Pq.PQcmdTuples(res));
+            n = parse_count(view(&count));
+            free_text(&mut count);
         }
         Pq.PQclear(res);
         Result.Ok(n)
     }
 
-    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+    fn transaction_in(&mut self, step: Step) -> Result<i64, DbError> {
         // PostgreSQL only warns about a BEGIN inside a transaction or a COMMIT outside one.
         let idle: bool = !is_zero(self.db) && Pq.PQtransactionStatus(self.db) == 0;
         let sql: &str = match step {
@@ -344,15 +381,49 @@ impl Database for Postgres {
             Result.Err(e) => { return Result.Err(e); }
         };
         // After an error, PostgreSQL answers COMMIT with a rollback and calls it a success.
-        let did: String = c_str(Pq.PQcmdStatus(res));
+        let mut did: String = c_str(Pq.PQcmdStatus(res));
         Pq.PQclear(res);
-        if committing && did.as_str() != "COMMIT" {
+        let committed: bool = view(&did) == "COMMIT";
+        free_text(&mut did);
+        if committing && !committed {
             return Result.Err(self.refuse(DbError.Other, "rolled back because a statement of the transaction had failed"));
         }
         Result.Ok(0)
     }
 
-    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+    fn read_row(&mut self, res: *mut u8, r: i32, cols: i32) -> Result<Vec<Value>, DbError> {
+        let mut row: Vec<Value> = Vec.new();
+        let mut c: i32 = 0;
+        while c < cols {
+            let oid: i32 = Pq.PQftype(res, c) as i32;
+            let p: *const u8 = Pq.PQgetvalue(res, r, c);
+            let n: i32 = Pq.PQgetlength(res, r, c);
+            if Pq.PQgetisnull(res, r, c) != 0 { row.push(Value.Null); }
+            else if oid == OID_INT8 || oid == OID_INT4 || oid == OID_INT2 { row.push(Value.Int(read_int(addr_of(p), n as u64))); }
+            else if oid == OID_FLOAT8 { row.push(Value.Float(read_f64(addr_of(p)))); }
+            else if oid == OID_TEXT || oid == OID_VARCHAR || oid == OID_BPCHAR { row.push(Value.Text(copy_str(p, n as usize))); }
+            else if oid == OID_BOOL { row.push(Value.Bool(ptr_read_u8(addr_of(p)) != 0)); }
+            else if oid == OID_BYTEA { row.push(Value.Bytes(read_bytes(p, n as usize))); }
+            else if oid == OID_NUMERIC || oid == OID_DATE || oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ {
+                let v: Value = if oid == OID_NUMERIC { read_numeric(addr_of(p)) } else if oid == OID_DATE { read_day(addr_of(p)) } else { read_time(addr_of(p)) };
+                match &v {
+                    Value.Null => {
+                        return Result.Err(self.refuse(DbError.Mismatch, "a date or decimal is out of range"));
+                    }
+                    _ => {}
+                }
+                row.push(v);
+            }
+            else {
+                // The bytes would be read as another type and give a wrong value.
+                return Result.Err(self.refuse(DbError.Mismatch, "a column has a type that is not supported yet"));
+            }
+            c = c + 1;
+        }
+        Result.Ok(row)
+    }
+
+    fn query_in(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
         let res: *mut u8 = match self.start(sql, params) {
             Result.Ok(r) => r,
             Result.Err(e) => { return Result.Err(e); }
@@ -362,40 +433,17 @@ impl Database for Postgres {
         let cols: i32 = Pq.PQnfields(res);
         let mut r: i32 = 0;
         while r < rows {
-            let mut row: Vec<Value> = Vec.new();
-            let mut c: i32 = 0;
-            while c < cols {
-                let oid: i32 = Pq.PQftype(res, c) as i32;
-                let p: *const u8 = Pq.PQgetvalue(res, r, c);
-                let n: i32 = Pq.PQgetlength(res, r, c);
-                if Pq.PQgetisnull(res, r, c) != 0 { row.push(Value.Null); }
-                else if oid == OID_INT8 || oid == OID_INT4 || oid == OID_INT2 { row.push(Value.Int(read_int(addr_of(p), n as u64))); }
-                else if oid == OID_FLOAT8 { row.push(Value.Float(read_f64(addr_of(p)))); }
-                else if oid == OID_TEXT || oid == OID_VARCHAR || oid == OID_BPCHAR { row.push(Value.Text(copy_str(p, n as usize))); }
-                else if oid == OID_BOOL { row.push(Value.Bool(ptr_read_u8(addr_of(p)) != 0)); }
-                else if oid == OID_BYTEA { row.push(Value.Bytes(read_bytes(p, n as usize))); }
-                else if oid == OID_NUMERIC || oid == OID_DATE || oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ {
-                    let v: Value = if oid == OID_NUMERIC { read_numeric(addr_of(p)) } else if oid == OID_DATE { read_day(addr_of(p)) } else { read_time(addr_of(p)) };
-                    match &v {
-                        Value.Null => {
-                            Pq.PQclear(res);
-                            return Result.Err(self.refuse(DbError.Mismatch, "a date or decimal is out of range"));
-                        }
-                        _ => {}
-                    }
-                    row.push(v);
-                }
-                else {
-                    // The bytes would be read as another type and give a wrong value.
-                    Pq.PQclear(res);
-                    return Result.Err(self.refuse(DbError.Mismatch, "a column has a type that is not supported yet"));
-                }
-                c = c + 1;
+            enter();
+            let read: Result<Vec<Value>, DbError> = self.read_row(res, r, cols);
+            leave();
+            match read {
+                Result.Ok(row) => { let mut r: Vec<Value> = row; settle_list(&mut r); out.push(r); }
+                Result.Err(e) => { Pq.PQclear(res); free_table(&mut out); return Result.Err(e); }
             }
-            out.push(row);
             r = r + 1;
         }
         Pq.PQclear(res);
+        settle_list(&mut out);
         Result.Ok(out)
     }
 }
