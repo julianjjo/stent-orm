@@ -1,0 +1,235 @@
+// Prototype: can Blood talk to SQLite? Open, create table, insert, query.
+// Errors are SQLite's i32 codes, matched by hand (no `?`, no String in Err), because
+// of two compiler bugs described in README.md. The text comes from errmsg(db).
+// Every sqlite3_* call below is a direct FFI call from Blood; there is no C shim.
+
+bridge "C" Sq {
+    fn sqlite3_open(path: *const u8, db: *mut *mut u8) -> i32;
+    fn sqlite3_close(db: *mut u8) -> i32;
+    fn sqlite3_errmsg(db: *mut u8) -> *const u8;
+    fn sqlite3_prepare_v2(db: *mut u8, sql: *const u8, n: i32, st: *mut *mut u8, tail: *mut u8) -> i32;
+    fn sqlite3_step(st: *mut u8) -> i32;
+    fn sqlite3_finalize(st: *mut u8) -> i32;
+    fn sqlite3_bind_int64(st: *mut u8, i: i32, v: i64) -> i32;
+    fn sqlite3_bind_double(st: *mut u8, i: i32, v: f64) -> i32;
+    fn sqlite3_bind_null(st: *mut u8, i: i32) -> i32;
+    fn sqlite3_bind_text(st: *mut u8, i: i32, v: *const u8, n: i32, destructor: *const u8) -> i32;
+    fn sqlite3_column_type(st: *mut u8, i: i32) -> i32;
+    fn sqlite3_column_int64(st: *mut u8, i: i32) -> i64;
+    fn sqlite3_column_double(st: *mut u8, i: i32) -> f64;
+    fn sqlite3_column_text(st: *mut u8, i: i32) -> *const u8;
+    fn sqlite3_column_bytes(st: *mut u8, i: i32) -> i32;
+    fn strlen(s: *const u8) -> usize;
+}
+
+const SQLITE_OK: i32 = 0;
+const SQLITE_NULL: i32 = 5;
+const SQLITE_ROW: i32 = 100;
+const SQLITE_DONE: i32 = 101;
+
+struct User {
+    id: i64,
+    name: String,
+    score: f64,
+    email: Option<String>,
+}
+
+fn str_ptr(s: &str) -> *const u8 {
+    @unsafe { s as *const u8 }
+}
+
+// Copies n bytes from C memory. String has no from-bytes constructor and
+// push(byte as char) would re-encode bytes >= 0x80, so size it, then overwrite.
+fn copy_str(p: *const u8, n: usize) -> String {
+    let mut s: String = String.new();
+    let mut i: usize = 0;
+    while i < n {
+        s.push(' ');
+        i = i + 1;
+    }
+    let src: usize = @unsafe { p as usize };
+    let dst_ptr: *const u8 = str_ptr(s.as_str());
+    let dst: usize = @unsafe { dst_ptr as usize };
+    i = 0;
+    while i < n {
+        ptr_write_u8((dst + i) as u64, ptr_read_u8((src + i) as u64));
+        i = i + 1;
+    }
+    s
+}
+
+fn errmsg(db: *mut u8) -> String {
+    let p: *const u8 = Sq.sqlite3_errmsg(db);
+    copy_str(p, Sq.strlen(p))
+}
+
+fn print_error(label: &str, code: i32, db: *mut u8) {
+    print_str(label);
+    print_int(code);
+    print_str(": ");
+    let msg: String = errmsg(db);
+    println_str(msg.as_str());
+}
+
+fn open(path_nul: &str) -> Result<*mut u8, i32> {
+    let mut db: *mut u8 = @unsafe { 0 as *mut u8 };
+    let rc: i32 = Sq.sqlite3_open(str_ptr(path_nul), @unsafe { &mut db as *mut *mut u8 });
+    if rc != SQLITE_OK {
+        Sq.sqlite3_close(db);
+        return Result.Err(rc);
+    }
+    Result.Ok(db)
+}
+
+fn prepare(db: *mut u8, sql: &str) -> Result<*mut u8, i32> {
+    let null: *mut u8 = @unsafe { 0 as *mut u8 };
+    let mut st: *mut u8 = null;
+    let rc: i32 = Sq.sqlite3_prepare_v2(db, str_ptr(sql), sql.len() as i32,
+        @unsafe { &mut st as *mut *mut u8 }, null);
+    if rc != SQLITE_OK {
+        return Result.Err(rc);
+    }
+    Result.Ok(st)
+}
+
+// Steps a statement that returns no rows and always finalizes it.
+fn finish(st: *mut u8) -> Result<i32, i32> {
+    let rc: i32 = Sq.sqlite3_step(st);
+    if rc != SQLITE_DONE {
+        Sq.sqlite3_finalize(st);
+        return Result.Err(rc);
+    }
+    Sq.sqlite3_finalize(st);
+    Result.Ok(0)
+}
+
+fn exec(db: *mut u8, sql: &str) -> Result<i32, i32> {
+    let st: *mut u8 = match prepare(db, sql) {
+        Result.Ok(s) => s,
+        Result.Err(e) => { return Result.Err(e); }
+    };
+    finish(st)
+}
+
+fn bind_text(st: *mut u8, i: i32, v: &str) -> i32 {
+    // -1 = SQLITE_TRANSIENT: SQLite copies the bytes before returning.
+    // Goes through i64: a bare literal cast to a pointer is cut to 32 bits.
+    let minus_one: i64 = -1;
+    let addr: usize = minus_one as usize;
+    let transient: *const u8 = @unsafe { addr as *const u8 };
+    Sq.sqlite3_bind_text(st, i, str_ptr(v), v.len() as i32, transient)
+}
+
+fn insert(db: *mut u8, u: &User) -> Result<i32, i32> {
+    let st: *mut u8 = match prepare(db, "INSERT INTO users(id, name, score, email) VALUES (?, ?, ?, ?)") {
+        Result.Ok(s) => s,
+        Result.Err(e) => { return Result.Err(e); }
+    };
+    let mut rc: i32 = Sq.sqlite3_bind_int64(st, 1, u.id);
+    if rc == SQLITE_OK { rc = bind_text(st, 2, u.name.as_str()); }
+    if rc == SQLITE_OK { rc = Sq.sqlite3_bind_double(st, 3, u.score); }
+    if rc == SQLITE_OK {
+        rc = match &u.email {
+            Option.Some(e) => bind_text(st, 4, e.as_str()),
+            Option.None => Sq.sqlite3_bind_null(st, 4),
+        };
+    }
+    if rc != SQLITE_OK {
+        Sq.sqlite3_finalize(st);
+        return Result.Err(rc);
+    }
+    finish(st)
+}
+
+fn column_str(st: *mut u8, i: i32) -> String {
+    let p: *const u8 = Sq.sqlite3_column_text(st, i);
+    copy_str(p, Sq.sqlite3_column_bytes(st, i) as usize)
+}
+
+fn select_min_score(db: *mut u8, min: f64) -> Result<Vec<User>, i32> {
+    let st: *mut u8 = match prepare(db, "SELECT id, name, score, email FROM users WHERE score >= ? ORDER BY id") {
+        Result.Ok(s) => s,
+        Result.Err(e) => { return Result.Err(e); }
+    };
+    Sq.sqlite3_bind_double(st, 1, min);
+    let mut out: Vec<User> = Vec.new();
+    let mut rc: i32 = Sq.sqlite3_step(st);
+    while rc == SQLITE_ROW {
+        let mut email: Option<String> = Option.None;
+        if Sq.sqlite3_column_type(st, 3) != SQLITE_NULL {
+            email = Option.Some(column_str(st, 3));
+        }
+        out.push(User {
+            id: Sq.sqlite3_column_int64(st, 0),
+            name: column_str(st, 1),
+            score: Sq.sqlite3_column_double(st, 2),
+            email: email,
+        });
+        rc = Sq.sqlite3_step(st);
+    }
+    if rc != SQLITE_DONE {
+        Sq.sqlite3_finalize(st);
+        return Result.Err(rc);
+    }
+    Sq.sqlite3_finalize(st);
+    Result.Ok(out)
+}
+
+fn text(s: &str) -> String {
+    let mut o: String = String.new();
+    o.push_str(s);
+    o
+}
+
+fn demo(db: *mut u8) -> Result<i32, i32> {
+    match exec(db, "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, email TEXT)") { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    let u1: User = User { id: 1, name: text("Ana Muñoz 🩸"), score: 9.5, email: Option.Some(text("ana@example.com")) };
+    match insert(db, &u1) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    let u2: User = User { id: 9007199254740993, name: text("x'); DROP TABLE users;--"), score: 7.25, email: Option.None };
+    match insert(db, &u2) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    let u3: User = User { id: 3, name: text("filtered out"), score: 1.0, email: Option.None };
+    match insert(db, &u3) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+
+    let users: Vec<User> = match select_min_score(db, 5.0) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e); }
+    };
+    println_int(users.len() as i32);
+    for u in &users {
+        print_i64(u.id);
+        print_str(" | ");
+        print_str(u.name.as_str());
+        print_str(" | ");
+        print_str(f64_to_string(u.score));
+        print_str(" | ");
+        match &u.email {
+            Option.Some(e) => println_str(e.as_str()),
+            Option.None => println_str("NULL"),
+        }
+    }
+
+    let dup: User = User { id: 1, name: text("dup"), score: 0.0, email: Option.None };
+    match insert(db, &dup) {
+        Result.Ok(_) => { println_str("FAILED: duplicate id was accepted"); return Result.Err(0); }
+        Result.Err(e) => { print_error("expected error ", e, db); }
+    }
+    match exec(db, "SELEC 1") {
+        Result.Ok(_) => { println_str("FAILED: bad SQL was accepted"); return Result.Err(0); }
+        Result.Err(e) => { print_error("expected error ", e, db); }
+    }
+    Result.Ok(0)
+}
+
+fn main() -> i32 {
+    let db: *mut u8 = match open("demo.db\0") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { print_str("FAILED to open: "); println_int(e); return 1; }
+    };
+    let code: i32 = match demo(db) {
+        Result.Ok(_) => 0,
+        Result.Err(e) => { print_error("FAILED ", e, db); 1 }
+    };
+    // Non-zero here means a statement was leaked.
+    if Sq.sqlite3_close(db) != SQLITE_OK { println_str("FAILED: close"); return 1; }
+    code
+}
