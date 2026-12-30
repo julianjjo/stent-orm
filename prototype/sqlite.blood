@@ -10,6 +10,8 @@ bridge "C" Sq {
     fn sqlite3_open(path: *const u8, db: *mut *mut u8) -> i32;
     fn sqlite3_close(db: *mut u8) -> i32;
     fn sqlite3_errmsg(db: *mut u8) -> *const u8;
+    fn sqlite3_errcode(db: *mut u8) -> i32;
+    fn sqlite3_errstr(code: i32) -> *const u8;
     fn sqlite3_prepare_v2(db: *mut u8, sql: *const u8, n: i32, st: *mut *mut u8, tail: *mut u8) -> i32;
     fn sqlite3_step(st: *mut u8) -> i32;
     fn sqlite3_finalize(st: *mut u8) -> i32;
@@ -27,11 +29,14 @@ bridge "C" Sq {
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_NULL: i32 = 5;
+const SQLITE_MISMATCH: i32 = 20;
 const SQLITE_ROW: i32 = 100;
 const SQLITE_DONE: i32 = 101;
 
-fn errmsg(db: *mut u8) -> String {
-    let p: *const u8 = Sq.sqlite3_errmsg(db);
+// SQLite only has a message for its own errors; for a code we return, use its generic text.
+fn errmsg(db: *mut u8, code: i32) -> String {
+    let mut p: *const u8 = Sq.sqlite3_errstr(code);
+    if Sq.sqlite3_errcode(db) == code { p = Sq.sqlite3_errmsg(db); }
     copy_str(p, Sq.strlen(p))
 }
 
@@ -39,7 +44,7 @@ fn print_error(label: &str, code: i32, db: *mut u8) {
     print_str(label);
     print_int(code);
     print_str(": ");
-    let msg: String = errmsg(db);
+    let msg: String = errmsg(db, code);
     println_str(msg.as_str());
 }
 
@@ -118,6 +123,8 @@ fn column_str(st: *mut u8, i: i32) -> String {
     copy_str(p, Sq.sqlite3_column_bytes(st, i) as usize)
 }
 
+fn is_null(st: *mut u8, i: i32) -> bool { Sq.sqlite3_column_type(st, i) == SQLITE_NULL }
+
 fn select_min_score(db: *mut u8, min: f64) -> Result<Vec<User>, i32> {
     let st: *mut u8 = match prepare(db, "SELECT id, name, score, email FROM users WHERE score >= ? ORDER BY id") {
         Result.Ok(s) => s,
@@ -127,8 +134,13 @@ fn select_min_score(db: *mut u8, min: f64) -> Result<Vec<User>, i32> {
     let mut out: Vec<User> = Vec.new();
     let mut rc: i32 = Sq.sqlite3_step(st);
     while rc == SQLITE_ROW {
+        // SQLite would convert a NULL to 0 or to empty text.
+        if is_null(st, 0) || is_null(st, 1) || is_null(st, 2) {
+            Sq.sqlite3_finalize(st);
+            return Result.Err(SQLITE_MISMATCH);
+        }
         let mut email: Option<String> = Option.None;
-        if Sq.sqlite3_column_type(st, 3) != SQLITE_NULL {
+        if !is_null(st, 3) {
             email = Option.Some(column_str(st, 3));
         }
         out.push(User {

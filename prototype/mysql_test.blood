@@ -258,3 +258,29 @@ fn statements_without_a_connection_keep_code_and_message() {
     }
     assert_eq_str(c.error.as_str(), "Lost connection to MySQL server during query");
 }
+
+#[test]
+fn parameters_that_do_not_fit_in_memory_are_an_error() {
+    // 2^50 binds: calloc returns null.
+    let p: Binds = binds_new(1125899906842624);
+    assert_eq_u64(p.addr, 0);
+    bind_i64(&p, 0, 1);
+    bind_f64(&p, 1, 1.0);
+    bind_text(&p, 2, "x");
+    bind_null(&p, 3);
+    let mut c: Conn = disconnected();
+    assert_eq_int(code(exec(&mut c, "SELECT 1", &p)), 2008);
+    assert_eq_str(c.error.as_str(), "out of memory");
+}
+
+#[test]
+fn text_that_does_not_fit_in_memory_is_an_error() {
+    let b: Binds = row_binds();
+    ptr_write_u64(cell_at(&b, 1) + 8, 1152921504606846976);
+    assert_eq_int(read_code(&b), 2008);
+}
+
+#[test]
+fn no_parameters_is_not_out_of_memory() {
+    assert(binds_new(0).addr != 0);
+}

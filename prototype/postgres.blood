@@ -82,7 +82,8 @@ fn copy_reversed(src: u64, dst: u64) {
 }
 
 fn params_new(n: u64) -> Params {
-    // At least one byte, so that a null pointer only ever means out of memory.
+    // At least one byte, so that a null pointer only ever means out of memory. The bind_*
+    // functions then do nothing, and run returns the error.
     let p: *mut u8 = Pq.calloc((n * 28 + 1) as usize, 1);
     Params { addr: addr_of(@unsafe { p as *const u8 }), n: n }
 }
@@ -90,6 +91,7 @@ fn params_new(n: u64) -> Params {
 fn cell_at(p: &Params, i: u64) -> u64 { p.addr + p.n * 8 + i * 8 }
 
 fn set_param(p: &Params, i: u64, oid: i32, value: u64, len: i32) {
+    if p.addr == 0 { return; }
     ptr_write_u64(p.addr + i * 8, value);
     ptr_write_i32(p.addr + p.n * 16 + i * 4, oid);
     ptr_write_i32(p.addr + p.n * 20 + i * 4, len);
@@ -97,6 +99,7 @@ fn set_param(p: &Params, i: u64, oid: i32, value: u64, len: i32) {
 }
 
 fn bind_i64(p: &Params, i: u64, v: i64) {
+    if p.addr == 0 { return; }
     let mut tmp: i64 = v;
     let src: *mut i64 = @unsafe { &mut tmp as *mut i64 };
     let a: usize = @unsafe { src as usize };
@@ -105,6 +108,7 @@ fn bind_i64(p: &Params, i: u64, v: i64) {
 }
 
 fn bind_f64(p: &Params, i: u64, v: f64) {
+    if p.addr == 0 { return; }
     let mut tmp: f64 = v;
     let src: *mut f64 = @unsafe { &mut tmp as *mut f64 };
     let a: usize = @unsafe { src as usize };
