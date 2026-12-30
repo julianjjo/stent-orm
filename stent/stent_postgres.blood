@@ -2,7 +2,7 @@
 // binary format, so numbers are never printed and parsed back. Its numbers are big-endian.
 
 mod stent;
-use stent.{Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release};
+use stent.{Step, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release};
 
 bridge "C" Pq {
     fn PQconnectdb(conninfo: *const u8) -> *mut u8;
@@ -13,6 +13,8 @@ bridge "C" Pq {
         lengths: *mut u8, formats: *mut u8, result_format: i32) -> *mut u8;
     fn PQresultStatus(res: *mut u8) -> i32;
     fn PQresultErrorField(res: *mut u8, field: i32) -> *const u8;
+    fn PQcmdStatus(res: *mut u8) -> *const u8;
+    fn PQtransactionStatus(db: *mut u8) -> i32;
     fn PQcmdTuples(res: *mut u8) -> *const u8;
     fn PQntuples(res: *mut u8) -> i32;
     fn PQnfields(res: *mut u8) -> i32;
@@ -204,6 +206,35 @@ impl Database for Postgres {
         }
         Pq.PQclear(res);
         Result.Ok(n)
+    }
+
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+        // PostgreSQL only warns about a BEGIN inside a transaction or a COMMIT outside one.
+        let idle: bool = !is_zero(self.db) && Pq.PQtransactionStatus(self.db) == 0;
+        let sql: &str = match step {
+            Step.Begin => {
+                if !is_zero(self.db) && !idle { return Result.Err(self.refuse(DbError.Other, "already in a transaction")); }
+                "BEGIN"
+            }
+            Step.Commit => {
+                if idle { return Result.Err(self.refuse(DbError.Other, "not in a transaction")); }
+                "COMMIT"
+            }
+            Step.Rollback => "ROLLBACK",
+        };
+        let committing: bool = match step { Step.Commit => true, _ => false };
+        let none: Vec<Value> = Vec.new();
+        let res: *mut u8 = match self.start(sql, &none) {
+            Result.Ok(r) => r,
+            Result.Err(e) => { return Result.Err(e); }
+        };
+        // After an error, PostgreSQL answers COMMIT with a rollback and calls it a success.
+        let did: String = c_str(Pq.PQcmdStatus(res));
+        Pq.PQclear(res);
+        if committing && did.as_str() != "COMMIT" {
+            return Result.Err(self.refuse(DbError.Other, "rolled back because a statement of the transaction had failed"));
+        }
+        Result.Ok(0)
     }
 
     fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {

@@ -1,6 +1,6 @@
 // The shop's code tested without any database: anything that implements Database will do.
 // Run by prototype/unit.sh, which appends these tests to shop.blood.
-use stent.{Dialect, Value, text};
+use stent.{Dialect, Step, Value, text};
 
 struct Fake {
     answer: i64, // rows that execute says it changed
@@ -19,6 +19,7 @@ impl Database for Fake {
         if self.fails { return Result.Err(DbError.Conflict); }
         Result.Ok(self.answer)
     }
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> { Result.Ok(0) }
     fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
         self.sql = text(sql);
         self.params = params.len();

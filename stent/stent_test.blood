@@ -22,6 +22,7 @@ impl Database for Recorder {
         for v in params { self.params.push(copy_value(v)); }
         Result.Ok(1)
     }
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> { Result.Ok(0) }
     fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
         self.sql = text(sql);
         let mut row: Vec<Value> = Vec.new();

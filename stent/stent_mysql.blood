@@ -3,7 +3,7 @@
 // fail if the installed header disagrees.
 
 mod stent;
-use stent.{Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release};
+use stent.{Step, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release};
 
 bridge "C" My {
     fn mysql_init(db: *mut u8) -> *mut u8;
@@ -11,6 +11,7 @@ bridge "C" My {
         name: *const u8, port: u32, socket: *const u8, flags: u64) -> *mut u8;
     fn mysql_set_character_set(db: *mut u8, name: *const u8) -> i32;
     fn mysql_close(db: *mut u8);
+    fn mysql_real_query(db: *mut u8, sql: *const u8, n: u64) -> i32;
     fn mysql_errno(db: *mut u8) -> u32;
     fn mysql_error(db: *mut u8) -> *const u8;
     fn mysql_stmt_init(db: *mut u8) -> *mut u8;
@@ -61,9 +62,11 @@ const CELL_SIZE: u64 = 24;
 pub struct Mysql {
     db: *mut u8,
     error: String,
+    open: bool, // in a transaction
+    lost: bool, // a deadlock or timeout rolled it back, and the application has not done so yet
 }
 
-pub fn new() -> Mysql { Mysql { db: as_ptr(0), error: String.new() } }
+pub fn new() -> Mysql { Mysql { db: as_ptr(0), error: String.new(), open: false, lost: false } }
 
 struct Binds { addr: u64, n: u64 }
 
@@ -146,6 +149,8 @@ impl Mysql {
     pub fn close(&mut self) {
         if !is_zero(self.db) { My.mysql_close(self.db); }
         self.db = as_ptr(0);
+        self.open = false;
+        self.lost = false;
     }
 
     fn refuse(&mut self, e: DbError, msg: &str) -> DbError {
@@ -156,14 +161,31 @@ impl Mysql {
     // Saves the statement's error and closes it, which would clear the error in the client.
     fn failed(&mut self, st: *mut u8) -> DbError {
         self.error = c_str(My.mysql_stmt_error(st));
-        let e: DbError = common_error(My.mysql_stmt_errno(st) as i32);
+        let code: i32 = My.mysql_stmt_errno(st) as i32;
         My.mysql_stmt_close(st);
-        e
+        self.note(code)
+    }
+
+    // A deadlock ends the whole transaction, and what came next would be saved on its own. So can
+    // a lock timeout, depending on innodb_rollback_on_timeout.
+    fn note(&mut self, code: i32) -> DbError {
+        if (code == 1213 || code == 1205) && self.open { self.lost = true; }
+        common_error(code)
+    }
+
+    // Runs a statement that MySQL does not accept as a prepared one.
+    fn plain(&mut self, sql: &str) -> Result<i64, DbError> {
+        if is_zero(self.db) { return Result.Err(self.refuse(DbError.Connection, "not connected")); }
+        if My.mysql_real_query(self.db, str_ptr(sql), sql.len() as u64) == 0 { return Result.Ok(0); }
+        self.error = c_str(My.mysql_error(self.db));
+        let code: i32 = My.mysql_errno(self.db) as i32;
+        Result.Err(self.note(code))
     }
 
     // Prepares and executes. On Ok the caller closes the statement.
     fn start(&mut self, sql: &str, params: &Vec<Value>) -> Result<*mut u8, DbError> {
         if is_zero(self.db) { return Result.Err(self.refuse(DbError.Connection, "not connected")); }
+        if self.lost { return Result.Err(self.refuse(DbError.Conflict, "a deadlock rolled back the transaction")); }
         let st: *mut u8 = My.mysql_stmt_init(self.db);
         if is_zero(st) { return Result.Err(self.refuse(DbError.Other, "out of memory")); }
         if My.mysql_stmt_prepare(st, str_ptr(sql), sql.len() as u64) != 0 {
@@ -278,6 +300,30 @@ impl Database for Mysql {
         if n < 0 { n = 0; }
         My.mysql_stmt_close(st);
         Result.Ok(n)
+    }
+
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+        let sql: &str = match step {
+            Step.Begin => {
+                // MySQL would commit the first transaction.
+                if self.open { return Result.Err(self.refuse(DbError.Other, "already in a transaction")); }
+                "START TRANSACTION"
+            }
+            Step.Commit => {
+                if !self.open { return Result.Err(self.refuse(DbError.Other, "not in a transaction")); }
+                if self.lost { return Result.Err(self.refuse(DbError.Conflict, "a deadlock rolled back the transaction")); }
+                "COMMIT"
+            }
+            Step.Rollback => "ROLLBACK",
+        };
+        match self.plain(sql) {
+            Result.Ok(n) => {
+                self.lost = false;
+                self.open = match step { Step.Begin => true, _ => false };
+                Result.Ok(n)
+            }
+            Result.Err(e) => Result.Err(e),
+        }
     }
 
     fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {

@@ -2,7 +2,7 @@
 
 Define your own models, and use them on SQLite, MySQL and PostgreSQL with the same code.
 
-It is early: there are no transactions, connection pool, migrations or relations yet, and a column
+It is early: there is no connection pool, migrations or relations yet, and a column
 can only be `i32`, `i64`, `f64` or `String`, or an `Option` of those.
 
 ## Models
@@ -60,6 +60,36 @@ placeholders are the database's own.
 Values never go into the SQL. Table and column names do, so they are quoted and can only have
 ASCII letters, digits and `_`; anything else is `DbError.BadQuery`.
 
+## Transactions
+
+```blood
+fn pay(db: &mut dyn Database, order: &Order) -> Result<i64, DbError> { ... }
+
+let paid: Result<i64, DbError> = stent.transaction(db, &order, pay);
+```
+
+Everything `pay` did is kept if it returns `Ok`, and undone if it returns `Err`. It must be a plain
+function, and `order` can be any type with what it needs: a Blood closure that captures variables
+corrupts memory when it is called this way.
+
+An error can end the transaction before `pay` does, such as a deadlock in MySQL or any error in
+PostgreSQL. If `pay` hides it and returns `Ok`, the result is still an error and nothing is saved.
+Transactions do not nest. `CREATE TABLE` and the like commit the transaction in MySQL.
+
+### Doing something only once
+
+[`example/otp.blood`](../example/otp.blood) accepts a one-time code once, however many requests
+bring it at the same time. The condition goes in the `update`:
+
+```blood
+unused.filter(eq("id", &login.code_id)).filter(eq("used", &0));
+match stent.update(db, &use_it, &unused) {
+    Result.Ok(rows) => { if rows != 1 { return Result.Ok(false); } }
+```
+
+Reading the code first and marking it afterwards is not safe, not even in a transaction.
+`otp_race.sh` checks this with eight processes on each database.
+
 ## Errors
 
 `Duplicate`, `Constraint`, `Conflict` (try again), `Connection`, `Mismatch` (the column does not
@@ -69,7 +99,7 @@ has the text.
 ## Frameworks, pools and tests
 
 Application code receives `db: &mut dyn Database` and never names a database. `Database` is a trait
-with four methods: `dialect`, `execute`, `query` and `message`. Implement it to plug the ORM into a
+with five methods: `dialect`, `execute`, `query`, `transaction` and `message`. Implement it to plug the ORM into a
 framework, add a pool or logging, or fake the database in a test.
 
 [`example/`](../example) shows it: `shop.blood` is the application, `main.blood` runs it on the

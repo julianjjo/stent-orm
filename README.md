@@ -21,7 +21,8 @@ systems language with algebraic effects and generational memory safety.
 | 64-bit integers, floats, UTF-8 text and optional (`NULL`) columns | Works, in the prototype |
 | Defining your own models and DTOs | Works, in the ORM |
 | One API and the same errors for the three databases | Works, in the ORM |
-| Transactions; dates, decimals, booleans and binary columns | Planned |
+| Transactions, and rows affected by each change | Works, in the ORM |
+| Dates, decimals, booleans and binary columns | Planned |
 | Connection pool, required TLS, migrations and relations | Planned |
 | A package you can import | Not possible yet: Blood has no packages, so you copy the files |
 

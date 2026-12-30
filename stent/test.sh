@@ -1,15 +1,27 @@
 #!/bin/bash
 # Tests the ORM and runs the example on the three databases. Run by compose.yml.
 set -euo pipefail
-# Blood looks for modules next to the program, so everything goes in one directory.
-work=$(mktemp -d)
-cp /repo/stent/* /repo/example/* /repo/prototype/unit.sh "$work"
-cd "$work"
+
+# Blood looks for modules next to the program, so everything goes in one directory. The unit
+# tests get another one, to run at the same time as the examples.
+work() { local d; d=$(mktemp -d); cp /repo/stent/* /repo/example/* /repo/prototype/unit.sh "$d"; echo "$d"; }
+
+units=$(work)
+(cd "$units" && bash unit.sh shop_test stent_test stent_sqlite_test stent_mysql_test stent_postgres_test) >"$units/out.txt" 2>&1 &
+unit_pid=$!
+# If an example fails first, do not leave without the result of the unit tests.
+trap 'code=$?; wait $unit_pid || code=1; cat "$units/out.txt"; exit $code' EXIT
+
+cd "$(work)"
 clang-18 -fsyntax-only -I/usr/include/mysql mysql_layout.c
 
-/opt/blood/blood build --no-cache main.blood >build.log 2>&1 || { cat build.log; exit 1; }
-# Blood reports type errors in imported modules as warnings and compiles them anyway.
-if grep -A5 '^warning\[' build.log; then echo "FAILED: type errors in a module"; exit 1; fi
+build() {
+    /opt/blood/blood build --no-cache "$1.blood" >"$1.log" 2>&1 || { cat "$1.log"; exit 1; }
+    # Blood reports type errors in imported modules as warnings and compiles them anyway.
+    if grep -A5 '^warning\[' "$1.log"; then echo "FAILED: type errors in a module"; exit 1; fi
+}
+build main
+build otp_race
 
 cat >want.txt <<'OUT'
 0 row(s)
@@ -28,6 +40,5 @@ for db in sqlite mysql postgres; do
     ./build/debug/main $db >got.txt
     diff want.txt got.txt
     echo "ok     example on $db"
+    bash otp_race.sh $db
 done
-
-bash unit.sh shop_test stent_test stent_sqlite_test stent_mysql_test stent_postgres_test

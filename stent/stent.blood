@@ -31,6 +31,8 @@ pub enum DbError {
 // How a database writes placeholders and quotes names.
 pub enum Dialect { Sqlite, Mysql, Postgres }
 
+pub enum Step { Begin, Commit, Rollback }
+
 // The only thing application code and frameworks need to know about a database.
 // Implement it to plug in a pool, a logger, or a fake for tests.
 pub trait Database {
@@ -38,6 +40,9 @@ pub trait Database {
     // Runs one statement and returns how many rows it inserted, matched or deleted.
     fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError>;
     fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError>;
+    // Begin inside a transaction and Commit outside one are errors, and so is a Commit that the
+    // database turned into a rollback. Application code should call stent.transaction instead.
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError>;
     // The text of the last error. The ORM writes its own errors here too.
     fn message(&mut self) -> &mut String;
 }
@@ -410,6 +415,36 @@ pub fn delete(db: &mut dyn Database, table: &str, q: &Query) -> Result<i64, DbEr
 
 // Only MySQL has UPDATE ... LIMIT. Ignoring the limit would change more rows than asked.
 fn has_order(q: &Query) -> bool { q.max >= 0 || q.order.len() > 0 }
+
+// Runs work in a transaction: all of it is kept if it returns Ok, and none if it returns Err.
+// input is whatever work needs. It is a parameter because a Blood closure that captures variables
+// corrupts memory when it is called through a function type: pass a plain function.
+pub fn transaction<I, T>(db: &mut dyn Database, input: &I,
+        work: fn(&mut dyn Database, &I) -> Result<T, DbError>) -> Result<T, DbError> {
+    match db.transaction(Step.Begin) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { return Result.Err(e); }
+    }
+    let r: Result<T, DbError> = work(db, input);
+    match r {
+        Result.Ok(v) => {
+            match db.transaction(Step.Commit) {
+                Result.Ok(_) => Result.Ok(v),
+                Result.Err(e) => { undo(db); Result.Err(e) }
+            }
+        }
+        Result.Err(e) => { undo(db); Result.Err(e) }
+    }
+}
+
+// Rolls back keeping the message of the error that caused it. If the rollback fails, the
+// connection is gone and the server rolls back by itself, or there was nothing left to undo.
+fn undo(db: &mut dyn Database) {
+    let cause: String = text(db.message().as_str());
+    let _r: Result<i64, DbError> = db.transaction(Step.Rollback);
+    let slot: &mut String = db.message();
+    *slot = cause;
+}
 
 // ---- Text and memory, shared with the drivers ----
 

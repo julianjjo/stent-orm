@@ -73,3 +73,18 @@ fn an_error_in_a_later_row_is_not_a_short_result() {
     }
     assert_eq_int(Sq.sqlite3_close(db.db), 0);
 }
+
+#[test]
+fn nothing_is_saved_after_sqlite_rolls_back_by_itself() {
+    let mut db: Sqlite = memory();
+    expect(db.execute("CREATE TABLE t(a UNIQUE)", &no_params()), "ok");
+    expect(db.transaction(Step.Begin), "ok");
+    expect(db.execute("INSERT INTO t VALUES (1)", &no_params()), "ok");
+    expect(db.execute("INSERT OR ROLLBACK INTO t VALUES (1)", &no_params()), "duplicate");
+    expect(db.execute("INSERT INTO t VALUES (2)", &no_params()), "other");
+    expect(db.transaction(Step.Commit), "other");
+    expect(db.transaction(Step.Rollback), "ok");
+    match db.query("SELECT a FROM t", &no_params()) { Result.Ok(v) => assert_eq_usize(v.len(), 0), Result.Err(_) => panic("error") }
+    expect(db.execute("INSERT INTO t VALUES (3)", &no_params()), "ok");
+    assert_eq_int(Sq.sqlite3_close(db.db), 0);
+}

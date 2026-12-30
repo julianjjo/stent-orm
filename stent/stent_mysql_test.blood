@@ -93,3 +93,17 @@ fn error_codes_become_common_errors() {
     assert_eq_str(contract.error_name(common_error(2006)), "connection");
     assert_eq_str(contract.error_name(common_error(1064)), "other");
 }
+
+#[test]
+fn nothing_is_saved_after_a_deadlock_until_the_rollback() {
+    let mut db: Mysql = connected();
+    contract.sql(&mut db as &mut dyn Database, "CREATE TEMPORARY TABLE d(a INT)");
+    match db.transaction(Step.Begin) { Result.Ok(_) => {} Result.Err(_) => panic("begin") }
+    match db.plain("SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213") { Result.Ok(_) => panic("no error"), Result.Err(e) => assert_eq_str(contract.error_name(e), "conflict") }
+    match db.execute("INSERT INTO d VALUES (1)", &no_params()) { Result.Ok(_) => panic("saved"), Result.Err(e) => assert_eq_str(contract.error_name(e), "conflict") }
+    match db.transaction(Step.Commit) { Result.Ok(_) => panic("committed"), Result.Err(e) => assert_eq_str(contract.error_name(e), "conflict") }
+    match db.transaction(Step.Rollback) { Result.Ok(_) => {} Result.Err(_) => panic("rollback") }
+    assert_eq_i64(contract.sql(&mut db as &mut dyn Database, "INSERT INTO d VALUES (1)"), 1);
+    db.close();
+    match db.transaction(Step.Begin) { Result.Ok(_) => panic("begun"), Result.Err(e) => assert_eq_str(contract.error_name(e), "connection") }
+}
