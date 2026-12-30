@@ -7,7 +7,7 @@ set -euo pipefail
 work() { local d; d=$(mktemp -d); cp /repo/stent/* /repo/example/* /repo/prototype/unit.sh "$d"; echo "$d"; }
 
 units=$(work)
-(cd "$units" && bash unit.sh shop_test stent_test stent_sqlite_test stent_mysql_test stent_postgres_test stent_pool_test) >"$units/out.txt" 2>&1 &
+(cd "$units" && bash unit.sh shop_test stent_test stent_sqlite_test stent_mysql_test stent_postgres_test stent_pool_test stent_log_test) >"$units/out.txt" 2>&1 &
 unit_pid=$!
 # If an example fails first, do not leave without the result of the unit tests.
 trap 'code=$?; wait $unit_pid || code=1; cat "$units/out.txt"; exit $code' EXIT
@@ -48,4 +48,7 @@ done
 for db in mysql postgres; do
     [ "$(./build/debug/pooled $db)" = "1000 requests, lamps sold: 1" ] || { echo "FAILED pool on $db"; exit 1; }
     echo "ok     pool on $db"
+    ./build/debug/pooled $db log 2>log.txt >/dev/null
+    [ "$(grep -c ' ms: UPDATE .products. SET .stock. = ' log.txt)" = 1000 ] || { head log.txt; echo "FAILED log on $db"; exit 1; }
+    echo "ok     log on $db"
 done

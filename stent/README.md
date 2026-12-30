@@ -163,6 +163,34 @@ connections from each one. The pool opens nothing until the first `run`, so it c
 SQLite has no pool: opening a file is cheap, and it has a single writer anyway. Keep one connection
 open.
 
+## Slow queries
+
+`stent_log.blood` tells your program which statements were slow or failed. It goes around any
+database, and what it is around does not change:
+
+```blood
+fn write(e: &Entry) {
+    eprint_str(i64_to_string(e.micros / 1000));
+    eprint_str(" ms: ");
+    eprintln_str(e.sql);
+}
+
+fn sell(db: &mut dyn Database, sku: &String) -> Result<bool, DbError> {
+    let mut log: Logged = stent_log.new(db, 200, write); // from 200 ms, and 0 is everything
+    shop.sell_last(&mut log as &mut dyn Database, sku)
+}
+```
+
+`write` is yours, so it goes wherever your program writes. An `Entry` has the SQL, how many
+parameters it had, the time and the `DbError`, if any.
+
+- **It never has the values of the parameters**, which can be passwords, tokens or one-time codes, nor
+  the text of the error, where databases quote values. If you write SQL by hand with values in it,
+  those are in the SQL.
+- The time is what the program waited, with the network and the reading of the rows.
+- `BEGIN`, `COMMIT` and `ROLLBACK` are there too. Nothing of a pool's own is.
+- `write` must not keep the entry, nor use the database.
+
 ## Memory
 
 Blood never frees memory by itself, so a process that runs for months would grow until it is killed.
@@ -273,7 +301,7 @@ socket is not encrypted, so PostgreSQL refuses it with both. SQLite has no conne
 
 Application code receives `db: &mut dyn Database` and never names a database. `Database` is a trait
 with five methods: `dialect`, `execute`, `query`, `transaction` and `message`. Implement it to plug the ORM into a
-framework, add logging, or fake the database in a test.
+framework, or fake the database in a test.
 
 [`example/`](../example) shows it: `shop.blood` is the application, `main.blood` runs it on the
 three databases, and `shop_test.blood` tests it with none.
@@ -311,6 +339,11 @@ Found with the compiler pinned in the Dockerfile:
 - **`Result<(), E>`.** `Err` always comes back as the first variant, so operations return a number.
 - **Building a larger program in parallel.** Over some 200 functions, the compiler can lose the
   methods of a `dyn Database`, and the build fails in `llc`. `--no-parallel` avoids it.
+- **Calling a method of a `&mut dyn Database` that is in a struct.** It compiles and does nothing. Put
+  it in a variable first: `let db: &mut dyn Database = self.db;`.
+- **Passing a function that is defined further down in the file**, to `transaction`, `pool.run` or
+  `stent_log.new`. It compiles, and crashes when it is called: Blood passes it no arguments. Define it
+  before the function that passes it.
 - **Calling the methods of a generic type from another generic function.** The build fails in `llc`,
   so whatever uses a `Pool` names its driver.
 - **Calling a generic function from another one**, if it does anything that depends on the type. It

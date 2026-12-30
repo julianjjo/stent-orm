@@ -3,19 +3,32 @@
 
 mod stent;
 mod stent_pool;
+mod stent_log;
 mod stent_mysql;
 mod stent_postgres;
 mod shop;
 use stent.{Database, DbError, Value, text};
 use stent_pool.{Pool};
+use stent_log.{Logged, Entry};
 use stent_mysql.{Mysql};
 use stent_postgres.{Postgres};
 
 fn open_mysql(db: &mut Mysql) -> Result<i64, DbError> { db.connect("mysql", 3306, "stent", "stent", "stent") }
 fn open_postgres(db: &mut Postgres) -> Result<i64, DbError> { db.connect("") }
 
+// Slow or failed statements. Blood calls it wrong if it comes after the function that names it.
+fn write(e: &Entry) {
+    eprint_str(i64_to_string(e.micros / 1000));
+    eprint_str(" ms: ");
+    eprintln_str(e.sql);
+}
+
 // One request: any function that gets a Database.
-fn sell(db: &mut dyn Database, sku: &String) -> Result<bool, DbError> { shop.sell_last(db, sku) }
+fn sell(db: &mut dyn Database, sku: &String) -> Result<bool, DbError> {
+    // From 200 ms, or all of them with "log" as the second argument.
+    let mut log: Logged = stent_log.new(db, if args_get(2) == "log" { 0 } else { 200 }, write);
+    shop.sell_last(&mut log as &mut dyn Database, sku)
+}
 
 fn run_sql(db: &mut dyn Database, sql: &String) -> Result<i64, DbError> {
     let none: Vec<Value> = Vec.new();

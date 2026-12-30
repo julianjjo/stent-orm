@@ -177,13 +177,19 @@ pub fn parse_timestamp(s: &str) -> Option<Timestamp> {
     Option.Some(Timestamp { micros: days * DAY_MICROS + (hour * 3600 + minute * 60 + second) * 1000000 + fraction })
 }
 
-pub fn now() -> Timestamp {
+pub fn now() -> Timestamp { Timestamp { micros: clock(0) } }
+
+// Microseconds since some moment, to measure how long something takes: unlike now, it never jumps
+// when the clock of the system is set.
+pub fn ticks() -> i64 { clock(1) }
+
+fn clock(which: i32) -> i64 {
     let at: u64 = c_alloc(16);
     if at == 0 { panic("out of memory"); }
-    Libc.clock_gettime(0, as_ptr(at));
+    Libc.clock_gettime(which, as_ptr(at));
     let micros: i64 = ptr_read_i64(at) * 1000000 + ptr_read_i64(at + 8) / 1000;
     release(at);
-    Timestamp { micros: micros }
+    micros
 }
 
 // A number such as -19.90, or None if it is not one or does not fit.
