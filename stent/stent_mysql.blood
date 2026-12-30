@@ -3,7 +3,7 @@
 // fail if the installed header disagrees.
 
 mod stent;
-use stent.{Step, Tls, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, c_alloc, release, enter, leave, free_buffer, free_table, free_text, settle_list, view, set_text, the_same,
+use stent.{Step, Tls, Limits, limits, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, c_alloc, release, enter, leave, free_buffer, free_table, free_text, settle_list, view, set_text, the_same, pad,
     parse_decimal, parse_date, parse_timestamp, value_text, all_fit, write_str, write_bytes, read_bytes, bytes_len};
 
 bridge "C" My {
@@ -43,6 +43,10 @@ const MYSQL_DATA_TRUNCATED: i32 = 101;
 // were different.
 const CLIENT_FOUND_ROWS: u64 = 2;
 
+const OPT_CONNECT_TIMEOUT: i32 = 0;
+const OPT_READ_TIMEOUT: i32 = 11;
+const OPT_WRITE_TIMEOUT: i32 = 12;
+const GRACE: i64 = 5; // seconds for the server to stop a statement and say so
 const OPT_SSL_CA: i32 = 21;
 const OPT_SSL_MODE: i32 = 35;
 const SSL_REQUIRED: i32 = 3;
@@ -83,9 +87,10 @@ pub struct Mysql {
     open: bool, // in a transaction
     lost: bool, // a deadlock or timeout rolled it back, and the application has not done so yet
     tls: Tls,
+    limits: Limits,
 }
 
-pub fn new() -> Mysql { Mysql { db: as_ptr(0), error: String.new(), open: false, lost: false, tls: Tls.Preferred } }
+pub fn new() -> Mysql { Mysql { db: as_ptr(0), error: String.new(), open: false, lost: false, tls: Tls.Preferred, limits: limits(10, 60) } }
 
 struct Binds { addr: u64, n: u64 }
 
@@ -159,6 +164,7 @@ fn common_error(code: i32) -> DbError {
     if code == 1205 || code == 1213 { return DbError.Conflict; } // lock wait timeout, deadlock
     // Client errors about the connection, access denied, too many connections, shutdown.
     if (code >= 2002 && code <= 2006) || code == 2013 || code == 2055 { return DbError.Connection; }
+    if code == 3024 { return DbError.Timeout; }
     if code == 2026 || code == 2061 { return DbError.Connection; } // no TLS, or a login that needs it
     if code == 1040 || code == 1044 || code == 1045 || code == 1049 || code == 1053 { return DbError.Connection; }
     DbError.Other
@@ -169,6 +175,45 @@ fn is_zero(p: *mut u8) -> bool { addr_of(@unsafe { p as *const u8 }) == 0 }
 impl Mysql {
     // For the next connect, and every one after it.
     pub fn set_tls(&mut self, tls: Tls) { self.tls = tls; }
+
+    // For the next connect, and every one after it, in seconds. 0 is no limit.
+    pub fn set_timeouts(&mut self, connect: i64, query: i64) { self.limits = limits(connect, query); }
+
+    fn option(&mut self, name: i32, v: i64) -> bool {
+        let cell: u64 = c_alloc(4);
+        if cell == 0 { return false; }
+        ptr_write_i32(cell, v as i32);
+        let p: *mut u8 = as_ptr(cell);
+        let rc: i32 = My.mysql_options(self.db, name, @unsafe { p as *const u8 });
+        release(cell);
+        rc == 0
+    }
+
+    // The server stops a SELECT by itself at the limit. For the rest, which it lets go on, and if it
+    // does not answer, the client stops waiting.
+    fn use_limits(&mut self) -> bool {
+        if self.limits.connect > 0 && !self.option(OPT_CONNECT_TIMEOUT, self.limits.connect) { return false; }
+        if self.limits.query == 0 { return true; }
+        self.option(OPT_READ_TIMEOUT, self.limits.query + GRACE) && self.option(OPT_WRITE_TIMEOUT, self.limits.query + GRACE)
+    }
+
+    fn settings(&mut self) -> Result<i64, DbError> {
+        // TIMESTAMP columns and NOW() are in the time zone of the session.
+        let mut sql: String = String.new();
+        // MariaDB does not have the second one, and skips it.
+        sql.push_str("SET time_zone = '+00:00' /*!50708 , max_execution_time = ");
+        pad(&mut sql, self.limits.query * 1000, 0);
+        sql.push_str(" */");
+        // A lock that takes longer than the limit is a conflict, and not a lost connection. 50 is the
+        // default of MySQL.
+        if self.limits.query > 0 && self.limits.query < 50 {
+            sql.push_str(", innodb_lock_wait_timeout = ");
+            pad(&mut sql, self.limits.query, 0);
+        }
+        let r: Result<i64, DbError> = self.plain(view(&sql));
+        free_buffer(&sql);
+        r
+    }
 
     // Tells the client what self.tls asks for. False if it cannot do it.
     fn use_tls(&mut self) -> bool {
@@ -184,13 +229,7 @@ impl Mysql {
                 if rc != 0 { return false; }
             }
         }
-        let cell: u64 = c_alloc(4);
-        if cell == 0 { return false; }
-        ptr_write_i32(cell, mode);
-        let p: *mut u8 = as_ptr(cell);
-        let rc: i32 = My.mysql_options(self.db, OPT_SSL_MODE, @unsafe { p as *const u8 });
-        release(cell);
-        rc == 0
+        self.option(OPT_SSL_MODE, mode as i64)
     }
 
     fn is_protected(&self) -> bool {
@@ -208,6 +247,10 @@ impl Mysql {
         self.close();
         self.db = My.mysql_init(as_ptr(0));
         if is_zero(self.db) { return Result.Err(self.refuse(DbError.Other, "out of memory")); }
+        if !self.use_limits() {
+            self.close();
+            return Result.Err(self.refuse(DbError.Other, "the client library cannot limit the time"));
+        }
         if !self.use_tls() {
             self.close();
             return Result.Err(self.refuse(DbError.Connection, "the client library cannot require TLS"));
@@ -228,8 +271,9 @@ impl Mysql {
                 return Result.Err(self.refuse(DbError.Connection, "the connection is not encrypted"));
             }
             if My.mysql_set_character_set(self.db, @unsafe { "utf8mb4\0" as *const u8 }) == 0 {
-                // TIMESTAMP columns and NOW() are in the time zone of the session.
-                match self.plain("SET time_zone = '+00:00'") { Result.Ok(_) => { return Result.Ok(0); } Result.Err(_) => {} }
+                let r: Result<i64, DbError> = self.settings();
+                match &r { Result.Ok(_) => {} Result.Err(_) => self.close() }
+                return r;
             }
         }
         set_text(&mut self.error, c_str(My.mysql_error(self.db)));
@@ -261,6 +305,12 @@ impl Mysql {
     // A deadlock ends the whole transaction, and what came next would be saved on its own. So can
     // a lock timeout, depending on innodb_rollback_on_timeout.
     fn note(&mut self, code: i32) -> DbError {
+        // The client would connect again by itself for a ping, or read a late answer as another's.
+        // open stays, for the application to end its transaction.
+        if code == 2006 || code == 2013 || code == 2055 {
+            My.mysql_close(self.db);
+            self.db = as_ptr(0);
+        }
         if (code == 1213 || code == 1205) && self.open { self.lost = true; }
         common_error(code)
     }
@@ -453,6 +503,10 @@ impl Mysql {
     }
 
     fn transaction_in(&mut self, step: Step) -> Result<i64, DbError> {
+        if is_zero(self.db) {
+            match step { Step.Rollback => { self.open = false; } _ => {} }
+            return Result.Err(self.refuse(DbError.Connection, "not connected"));
+        }
         let sql: &str = match step {
             Step.Begin => {
                 // MySQL would commit the first transaction.
@@ -466,7 +520,10 @@ impl Mysql {
             }
             Step.Rollback => "ROLLBACK",
         };
-        match self.plain(sql) {
+        let r: Result<i64, DbError> = self.plain(sql);
+        // The server also ends the transaction when the connection is lost.
+        match step { Step.Rollback => { if is_zero(self.db) { self.open = false; } } _ => {} }
+        match r {
             Result.Ok(n) => {
                 self.lost = false;
                 self.open = match step { Step.Begin => true, _ => false };
@@ -522,6 +579,6 @@ impl stent.Reusable for Mysql {
         }
         self.open = false;
         self.lost = false;
-        self.plain("SET time_zone = '+00:00'")
+        self.settings()
     }
 }

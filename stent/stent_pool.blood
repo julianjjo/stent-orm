@@ -58,16 +58,16 @@ impl<C: Reusable> Pool<C> {
     // A connection that answers, for when run does not fit. It must be given back once, also after
     // an error, and not used again: Blood does not notice either mistake.
     pub fn take(&mut self) -> Result<C, DbError> {
-        // The last one given back is the least likely to have been closed by the server.
-        while self.idle.len() > 0 {
-            match self.idle.pop() {
-                Option.Some(c) => {
-                    let mut old: C = c;
-                    if old.is_alive() { self.taken = self.taken + 1; return Result.Ok(old); }
-                    old.shut();
-                }
-                Option.None => {}
+        match self.idle.pop() {
+            Option.Some(c) => {
+                let mut old: C = c;
+                if old.is_alive() { self.taken = self.taken + 1; return Result.Ok(old); }
+                old.shut();
+                // This was the last one used, so the others are most likely dead too, and finding it
+                // out can take the whole time limit for each one.
+                self.close();
             }
+            Option.None => {}
         }
         // With one thread, nobody could give one back while this waits.
         if self.taken >= self.max {

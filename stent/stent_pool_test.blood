@@ -247,3 +247,40 @@ fn a_connection_that_is_not_open_cannot_be_reused() {
     expect_error(m.reset(), "connection");
     expect_error(p.reset(), "connection");
 }
+
+// ---- Time limits ----
+
+fn open_mysql_1s(db: &mut Mysql) -> Result<i64, DbError> { db.set_timeouts(10, 1); open_mysql(db) }
+fn open_postgres_1s(db: &mut Postgres) -> Result<i64, DbError> { db.set_timeouts(10, 1); open_postgres(db) }
+
+fn endless(db: &mut dyn Database, _none: &String) -> Result<i64, DbError> { contract.endless(db) }
+fn hides_the_error(db: &mut dyn Database, sql: &String) -> Result<i64, DbError> {
+    match db.transaction(Step.Begin) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    match endless(db, sql) { Result.Ok(_) => panic("not cut"), Result.Err(_) => Result.Ok(1) }
+}
+fn whole_transaction(db: &mut dyn Database, sql: &String) -> Result<i64, DbError> { stent.transaction(db, sql, endless) }
+
+fn replaces_a_cut_connection(s: &mut dyn Subject, id: &str) {
+    let first: i64 = asked(s, id);
+    expect_error(s.run("", whole_transaction), "connection");
+    assert(s.error().len() > 0 && s.error().as_str() != "not connected");
+    assert_eq_usize(s.idle(), 0);
+    let second: i64 = asked(s, id);
+    assert(second != first);
+    // What was in the transaction is lost, so it is not Ok.
+    expect_error(s.run("", hides_the_error), "other");
+    assert_eq_str(s.error().as_str(), UNFINISHED);
+    assert(asked(s, id) != second);
+    s.close();
+}
+
+#[test]
+fn a_mysql_connection_cut_by_the_limit_is_replaced() {
+    let mut s: MyPool = MyPool { pool: new(1, stent_mysql.new, open_mysql_1s), held: Vec.new() };
+    replaces_a_cut_connection(&mut s as &mut dyn Subject, MYSQL_ID);
+}
+#[test]
+fn a_postgres_connection_cut_by_the_limit_is_replaced() {
+    let mut s: PgPool = PgPool { pool: new(1, stent_postgres.new, open_postgres_1s), held: Vec.new() };
+    replaces_a_cut_connection(&mut s as &mut dyn Subject, POSTGRES_ID);
+}

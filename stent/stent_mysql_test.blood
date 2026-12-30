@@ -163,3 +163,36 @@ fn verified_tls_checks_who_the_server_is() {
     expect_refused("mysql", Tls.Verified(text("/certs/missing.pem")));
     expect_refused("mysql", Tls.Verified(text("")));
 }
+
+// ---- Time limits ----
+
+#[test]
+fn a_server_that_does_not_answer_is_given_up_on() {
+    let mut db: Mysql = new();
+    db.set_timeouts(2, 1);
+    let start: i64 = stent.now().micros;
+    contract.expect_failed(db.connect("127.0.0.1", contract.silent_port(), "stent", "stent", "stent"), "connection");
+    assert(stent.now().micros - start < 8000000);
+}
+
+#[test]
+fn a_statement_that_takes_too_long_is_stopped() {
+    let mut db: Mysql = new();
+    db.set_timeouts(10, 1);
+    contract.expect_failed(db.connect("mysql", 3306, "stent", "stent", "stent"), "ok");
+    contract.time_limits(&mut db as &mut dyn Database, "SELECT COUNT(*) FROM information_schema.columns a, information_schema.columns b, information_schema.columns c");
+    // Until the application ends the transaction.
+    assert(db.open);
+    contract.expect_failed(db.transaction(Step.Rollback), "connection");
+    assert(!db.open);
+    // The limits are also for the next connection, and after a reset.
+    contract.expect_failed(db.connect("mysql", 3306, "stent", "stent", "stent"), "ok");
+    contract.expect_failed(db.reset(), "ok");
+    let v: Vec<Vec<Value>> = expect_rows(&mut db, "SELECT @@max_execution_time, @@innodb_lock_wait_timeout", "ok");
+    assert(is_int(&v[0][0], 1000) && is_int(&v[0][1], 1));
+    db.set_timeouts(-1, 0);
+    contract.expect_failed(db.connect("mysql", 3306, "stent", "stent", "stent"), "ok");
+    let none: Vec<Vec<Value>> = expect_rows(&mut db, "SELECT @@max_execution_time, @@innodb_lock_wait_timeout", "ok");
+    assert(is_int(&none[0][0], 0) && is_int(&none[0][1], 50));
+    db.close();
+}

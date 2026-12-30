@@ -99,6 +99,7 @@ pub fn error_name(e: DbError) -> &str {
         DbError.Connection => "connection",
         DbError.Mismatch => "mismatch",
         DbError.BadQuery => "bad query",
+        DbError.Timeout => "timeout",
     }
 }
 
@@ -669,4 +670,56 @@ fn memory(db: &mut dyn Database) {
     // Not 0, because Blood never frees the variables of the test itself. When stent did not free
     // its memory either, it was more than 50000.
     assert(grown < 2000);
+}
+
+// ---- Time limits ----
+
+bridge "C" Net {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32;
+    fn listen(s: i32, waiting: i32) -> i32;
+    fn getsockname(s: i32, name: *mut u8, len: *mut u8) -> i32;
+}
+
+// The port on 127.0.0.1 of a server that lets clients in and then never says anything.
+pub fn silent_port() -> i32 {
+    let s: i32 = Net.socket(2, 1, 0); // AF_INET, SOCK_STREAM
+    // Without bind, listen chooses a port.
+    assert_eq_int(Net.listen(s, 5), 0);
+    let name: u64 = stent.c_alloc(24);
+    ptr_write_i32(name + 16, 16);
+    assert_eq_int(Net.getsockname(s, stent.as_ptr(name), stent.as_ptr(name + 16)), 0);
+    let port: i32 = ptr_read_u8(name + 2) as i32 * 256 + ptr_read_u8(name + 3) as i32;
+    stent.release(name);
+    port
+}
+
+pub fn expect_failed(r: Result<i64, DbError>, name: &str) {
+    match r { Result.Ok(_) => assert_eq_str("ok", name), Result.Err(e) => assert_eq_str(error_name(e), name) }
+}
+
+// A statement that the server lets go on for longer than the limit.
+pub fn endless(db: &mut dyn Database) -> Result<i64, DbError> {
+    match db.dialect() {
+        stent.Dialect.Postgres => { sql(db, "SET statement_timeout = 0"); db.execute("SELECT pg_sleep(30)", &no_params()) }
+        _ => db.execute("DO SLEEP(30)", &no_params()),
+    }
+}
+
+// The server stops the first statement, and the connection still works. The second one, which the
+// server lets go on, ends the connection, also in the middle of a transaction.
+pub fn time_limits(db: &mut dyn Database, slow: &str) {
+    let start: i64 = stent.now().micros;
+    expect_failed(db.execute(slow, &no_params()), "timeout");
+    assert(db.message().len() > 0);
+    assert(stent.now().micros - start < 5000000);
+    sql(db, "SELECT 1");
+
+    count(db, db.transaction(Step.Begin));
+    expect_failed(endless(db), "connection");
+    let took: i64 = stent.now().micros - start;
+    assert(took > 5000000 && took < 15000000);
+    assert(db.message().len() > 0);
+    expect_failed(db.execute("SELECT 1", &no_params()), "connection");
+    expect_failed(db.transaction(Step.Begin), "connection");
+    expect_failed(db.transaction(Step.Commit), "connection");
 }

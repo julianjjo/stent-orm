@@ -171,3 +171,65 @@ fn an_address_is_accepted_too() {
     assert_eq_usize(expect_rows(&mut db, "SELECT 1", "ok").len(), 1);
     db.close();
 }
+
+// ---- Time limits ----
+
+#[test]
+fn a_server_that_does_not_answer_is_given_up_on() {
+    let mut db: Postgres = new();
+    db.set_timeouts(2, 1);
+    let mut info: String = text("host=127.0.0.1 port=");
+    info.push_str(i64_to_string(contract.silent_port() as i64));
+    let start: i64 = stent.now().micros;
+    contract.expect_failed(db.connect(info.as_str()), "connection");
+    assert(stent.now().micros - start < 8000000);
+}
+
+#[test]
+fn a_statement_that_takes_too_long_is_stopped() {
+    let mut db: Postgres = new();
+    db.set_timeouts(10, 1);
+    contract.expect_failed(db.connect(""), "ok");
+    contract.time_limits(&mut db as &mut dyn Database, "SELECT pg_sleep(30)");
+    // Until the application ends the transaction.
+    assert(db.cut);
+    contract.expect_failed(db.transaction(Step.Rollback), "connection");
+    assert(!db.cut);
+    // The limits are also for the next connection, and after a reset.
+    contract.expect_failed(db.connect(""), "ok");
+    contract.expect_failed(db.reset(), "ok");
+    expect_text(&mut db, "SHOW statement_timeout", "1s");
+    db.set_timeouts(-1, 0);
+    contract.expect_failed(db.connect(""), "ok");
+    expect_text(&mut db, "SHOW statement_timeout", "0");
+    db.close();
+}
+fn expect_text(db: &mut Postgres, sql: &str, want: &str) {
+    let v: Vec<Vec<Value>> = expect_rows(db, sql, "ok");
+    match &v[0][0] { Value.Text(s) => assert_eq_str(s.as_str(), want), _ => panic("not a text") }
+}
+
+#[test]
+fn copy_is_refused_instead_of_waiting_for_ever() {
+    let mut db: Postgres = connected();
+    expect_rows(&mut db, "COPY (SELECT 1) TO STDOUT", "other");
+    expect_rows(&mut db, "SELECT 1", "connection");
+    db.close();
+}
+
+// More than fits in the buffers of the sockets, in both directions.
+#[test]
+fn a_long_value_goes_and_comes_back_whole() {
+    let mut db: Postgres = connected();
+    let mut params: Vec<Value> = Vec.new();
+    let mut s: String = text("0123456789abcdef");
+    while s.len() < 30000000 { let half: String = text(s.as_str()); s.push_str(half.as_str()); }
+    params.push(Value.Text(s));
+    match db.query("SELECT $1::text, length($1::text)", &params) {
+        Result.Ok(rows) => {
+            match &rows[0][0] { Value.Text(back) => assert(match &params[0] { Value.Text(s) => s.as_str() == back.as_str(), _ => false }), _ => panic("not a text") }
+        }
+        Result.Err(_) => { println_str(db.error.as_str()); panic("query failed"); }
+    }
+    db.close();
+}
