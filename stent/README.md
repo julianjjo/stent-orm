@@ -78,18 +78,29 @@ let found: Result<Vec<Product>, DbError> = stent.find(db, &q);
 let added: Result<i64, DbError> = stent.insert(db, &product);
 let changed: Result<i64, DbError> = stent.update(db, &Stock { stock: 0 }, &q2);
 let removed: Result<i64, DbError> = stent.delete(db, "products", &q2);
+let how_many: Result<i64, DbError> = stent.count(db, "products", &q2);
+let id: Result<i64, DbError> = stent.insert_id(db, &new_user, "id");
+let loaded: Result<i64, DbError> = stent.insert_many(db, &products); // a Vec<Product>
 ```
 
-Comparisons are `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `is_null` and `not_null`, joined with AND.
+Comparisons are `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `is_null`, `not_null` and `is_in`. Each `filter` is
+joined to the others with AND, and `or` and `and` make one condition of two:
+
+```blood
+// (stock = 0 OR (price > 100 AND weight IS NULL)) AND sku IN (...)
+q.filter(or(eq("stock", &0), and(gt("price", &100.0), is_null("weight"))));
+q.filter(is_in("sku", &skus)); // a Vec<String>
+```
+
+An `or` is always in parentheses, so it never reaches more rows than the other filters allow.
+`is_in` with an empty list is no row, also in `update` and `delete`.
+
 `&all()` alone means every row, also in `update` and `delete`. Struct literals cannot go inside the
 head of a `match`: Blood does not parse it, so give them a name first.
 
 `insert`, `update` and `delete` return how many rows they inserted, matched or deleted. A row that
 already had the new values counts, on the three databases. So "do this only once" is an update with
 a condition, and checking that it returned 1.
-
-For anything else there is `db.execute(sql, &params)` and `db.query(sql, &params)`, where the
-placeholders are the database's own.
 
 A negative `limit` is `BadQuery`, so that a wrong calculation does not become "every row".
 
@@ -100,6 +111,43 @@ not. If it matters, as in codes and tokens, declare the column with an exact com
 
 Values never go into the SQL. Table and column names do, so they are quoted and can only have
 ASCII letters, digits and `_`; anything else is `DbError.BadQuery`.
+
+`count` takes no order or limit. To show a page and the total, count first and then add them to the
+same query.
+
+### Generated ids
+
+`insert_id` returns the id that the database gave to the new row. The model must leave that column
+out, so it is a DTO, and the last argument says its name:
+
+```blood
+pub struct NewUser { pub name: String } // users has an id that the database generates
+
+let id: Result<i64, DbError> = stent.insert_id(db, &NewUser { name: text("Ana") }, "id");
+```
+
+It works with `INTEGER PRIMARY KEY` in SQLite (3.35 or later), `AUTO_INCREMENT` in MySQL and `SERIAL`
+or `IDENTITY` in PostgreSQL. If the database gives no integer, it is `Mismatch`, but **the row is already
+there**: use a transaction if that matters. MySQL always returns its `AUTO_INCREMENT` column, whatever
+the name says.
+
+### Many rows at once
+
+`insert_many` inserts all the rows or none, and returns how many. It puts as many as it can in each
+statement. SQLite takes 32766 values in one, and MySQL and PostgreSQL 65535, counting one for each
+column of each row. If they do not fit in one, it uses a transaction.
+
+- **Inside a transaction of yours**, return its error, as with any other. If you hide it, some of the rows
+  can be saved.
+- It does not return the generated ids, because not every database says which is of which row. If you
+  need them, call `insert_id` for each row in a transaction.
+- A query with more values than that, such as an `is_in` with a very long list, is `BadQuery`.
+  `stent.max_params(&db.dialect())` is the limit.
+
+### Other SQL
+
+For anything else there is `db.execute(sql, &params)` and `db.query(sql, &params)`, where the
+placeholders are the database's own.
 
 ### What the drivers ask the database for
 
@@ -295,6 +343,9 @@ framework, add logging, or fake the database in a test.
 [`example/`](../example) shows it: `shop.blood` is the application, `main.blood` runs it on the
 three databases, and `shop_test.blood` tests it with none.
 
+An implementation of `query` must answer an `INSERT` for `insert_id` with one row that has the id. On
+MySQL, which has no `RETURNING`, the driver does it.
+
 To store your own type in a column, implement `Column` for it. If it has a `String` or a `Vec<u8>`,
 make it in `load` with `stent.text` or `stent.copy_bytes`, and implement `release` for `free_rows`.
 
@@ -340,7 +391,9 @@ Found with the compiler pinned in the Dockerfile:
   keeps that memory and uses it again.
 - **Naming a function like one of Blood's**, such as `alloc`. Another module that imports it gets
   Blood's, without a warning.
-- **Constants in generic functions.** Depending on the rest of the program, the compiler may not find
-  them (`E0801`), so the ORM has none there.
+- **Some functions and constants in generic functions** (`E0801`). The compiler mixes up two lists of
+  names, and a type parameter such as `T` can hide any function or constant, depending on the names
+  that come before it in the file. Declaring the type parameters at the top of the file avoids it, as
+  `enum TypeNames` does in `stent.blood`. Do the same if your own generic functions fail to build.
 - **Type errors in an imported module's functions** are only warnings. `test.sh` turns them into
   failures; do the same in your build.
