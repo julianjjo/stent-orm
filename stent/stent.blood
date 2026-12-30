@@ -959,7 +959,7 @@ pub fn message_of(db: &mut dyn Database) -> String {
 
 // Rolls back keeping the message of the error that caused it. If the rollback fails, the
 // connection is gone and the server rolls back by itself, or there was nothing left to undo.
-fn undo(db: &mut dyn Database) {
+pub fn undo(db: &mut dyn Database) {
     enter();
     undo_in(db);
     leave();

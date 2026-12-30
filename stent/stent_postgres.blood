@@ -207,6 +207,9 @@ fn starts_with(s: &str, prefix: &str) -> bool {
 fn common_error(state: &str) -> DbError {
     if starts_with(state, "23505") { return DbError.Duplicate; }
     if starts_with(state, "23") { return DbError.Constraint; }
+    // The outcome of a COMMIT is not known. PostgreSQL never says it, but CockroachDB does, and taking
+    // it for a conflict would do the transaction twice.
+    if starts_with(state, "40003") { return DbError.Connection; }
     if starts_with(state, "40") || starts_with(state, "55P03") { return DbError.Conflict; }
     if starts_with(state, "57014") { return DbError.Timeout; }
     // No state means that the error is the client's: the connection was lost.

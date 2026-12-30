@@ -1,0 +1,79 @@
+// Tests of stent_retry.blood that need no database. Run by prototype/unit.sh, which appends them to
+// it. retry_race.sh tries it with real deadlocks.
+use stent.{Dialect, Value, text};
+
+// Fails as many times as each count says, and writes down what it was asked to do.
+struct Fake { begins: i64, commits: i64, error: DbError, did: String, message: String }
+fn fake(begins: i64, commits: i64, error: DbError) -> Fake {
+    Fake { begins: begins, commits: commits, error: error, did: String.new(), message: text("why") }
+}
+impl Database for Fake {
+    fn dialect(&self) -> Dialect { Dialect.Sqlite }
+    fn message(&mut self) -> &mut String { &mut self.message }
+    fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> { self.did.push_str(sql); Result.Ok(1) }
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> { Result.Err(DbError.Other) }
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+        match step {
+            Step.Begin => { self.did.push('B'); self.begins = self.begins - 1; if self.begins >= 0 { return Result.Err(self.error); } }
+            Step.Commit => { self.did.push('C'); self.commits = self.commits - 1; if self.commits >= 0 { return Result.Err(self.error); } }
+            Step.Rollback => { self.did.push('R'); }
+        }
+        Result.Ok(0)
+    }
+}
+
+fn work(db: &mut dyn Database, n: &i64) -> Result<i64, DbError> {
+    let none: Vec<Value> = Vec.new();
+    db.execute("w", &none)
+}
+fn conflicts(db: &mut dyn Database, n: &i64) -> Result<i64, DbError> { Result.Err(DbError.Conflict) }
+fn duplicate(db: &mut dyn Database, n: &i64) -> Result<i64, DbError> { Result.Err(DbError.Duplicate) }
+
+fn name(r: Result<i64, DbError>) -> &str {
+    match r {
+        Result.Ok(_) => "ok",
+        Result.Err(e) => match e { DbError.Conflict => "conflict", DbError.Connection => "connection", DbError.Duplicate => "duplicate", _ => "another" },
+    }
+}
+
+fn expect(db: &mut Fake, attempts: i64, run: fn(&mut dyn Database, &i64) -> Result<i64, DbError>, want: &str, did: &str) {
+    let r: Result<i64, DbError> = transaction(db as &mut dyn Database, attempts, &0i64, run);
+    assert_eq_str(name(r), want);
+    assert_eq_str(db.did.as_str(), did);
+    assert_eq_str(db.message.as_str(), "why");
+}
+
+#[test]
+fn a_conflict_starts_the_whole_transaction_again() {
+    expect(&mut fake(0, 0, DbError.Conflict), 3, work, "ok", "BwC");
+    expect(&mut fake(0, 2, DbError.Conflict), 3, work, "ok", "BwCRBwCRBwC");
+    expect(&mut fake(1, 0, DbError.Conflict), 3, work, "ok", "BBwC");
+}
+
+#[test]
+fn it_gives_up_after_the_last_attempt() {
+    expect(&mut fake(0, 0, DbError.Other), 3, conflicts, "conflict", "BRBRBR");
+    expect(&mut fake(0, 0, DbError.Other), 1, conflicts, "conflict", "BR");
+    expect(&mut fake(0, 0, DbError.Other), 0, conflicts, "conflict", "BR");
+}
+
+#[test]
+fn no_other_error_is_tried_again() {
+    expect(&mut fake(0, 0, DbError.Other), 3, duplicate, "duplicate", "BR");
+    // It may have been saved.
+    expect(&mut fake(0, 1, DbError.Connection), 3, work, "connection", "BwCR");
+    expect(&mut fake(1, 0, DbError.Connection), 3, work, "connection", "B");
+}
+
+#[test]
+fn each_pause_is_longer_and_up_to_a_limit() {
+    assert_eq_i64(pause(1, 0), 10000);
+    assert_eq_i64(pause(1, 1234569999), 19999);
+    assert_eq_i64(pause(2, 0), 20000);
+    assert_eq_i64(pause(7, 0), 640000);
+    assert_eq_i64(pause(1000, 639999), 1279999);
+    let before: i64 = now().micros;
+    sleep(1100000);
+    let took: i64 = now().micros - before;
+    assert(took >= 1090000 && took < 3000000);
+}
