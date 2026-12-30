@@ -27,7 +27,8 @@ systems language with algebraic effects and generational memory safety.
 | Time limits to connect and for each statement, on MySQL and PostgreSQL | Works, in the ORM |
 | Memory that does not grow with each query, for processes that run for months | Works, in the ORM |
 | Dates, exact decimals, booleans and binary columns | Works, in the ORM |
-| Migrations and relations | Planned |
+| Migrations: changes to the tables, applied once and in order | Works, in the ORM |
+| Relations | Planned |
 | A package you can import | Not possible yet: Blood has no packages, so you copy the files |
 
 ## The ORM
