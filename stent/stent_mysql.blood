@@ -25,6 +25,7 @@ bridge "C" My {
     fn mysql_stmt_bind_result(st: *mut u8, binds: *mut u8) -> u8;
     fn mysql_stmt_execute(st: *mut u8) -> i32;
     fn mysql_stmt_affected_rows(st: *mut u8) -> u64;
+    fn mysql_stmt_insert_id(st: *mut u8) -> u64;
     fn mysql_stmt_result_metadata(st: *mut u8) -> *mut u8;
     fn mysql_fetch_field_direct(res: *mut u8, i: u32) -> *mut u8;
     fn mysql_free_result(res: *mut u8);
@@ -556,9 +557,19 @@ impl Mysql {
         }
         if b.n == 0 {
             release(b.addr);
+            // MySQL has no RETURNING: an INSERT answers with the AUTO_INCREMENT value of its first row,
+            // if there is one. Not with LAST_INSERT_ID(), which could be from an earlier statement.
+            let id: i64 = My.mysql_stmt_insert_id(st) as i64;
             My.mysql_stmt_close(st);
-            let none: Vec<Vec<Value>> = Vec.new();
-            return Result.Ok(none);
+            let mut answer: Vec<Vec<Value>> = Vec.new();
+            if id > 0 {
+                let mut row: Vec<Value> = Vec.new();
+                row.push(Value.Int(id));
+                settle_list(&mut row);
+                answer.push(row);
+                settle_list(&mut answer);
+            }
+            return Result.Ok(answer);
         }
         let r: Result<Vec<Vec<Value>>, DbError> = self.read_rows(st, &b);
         release(b.addr);
