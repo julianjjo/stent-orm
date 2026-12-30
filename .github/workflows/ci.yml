@@ -17,3 +17,5 @@ jobs:
         run: |
           docker build -t stent-proto prototype
           docker run --rm stent-proto
+      - name: Prototype against MySQL
+        run: docker compose -f prototype/compose.yml run --rm check

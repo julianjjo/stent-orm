@@ -1,0 +1,24 @@
+# Throwaway MySQL plus the check. Nothing is published to the host or kept on disk.
+services:
+  mysql:
+    image: mysql:8.4
+    environment: &login
+      MYSQL_DATABASE: stent
+      MYSQL_USER: stent
+      MYSQL_PASSWORD: stent
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    tmpfs: /var/lib/mysql
+    healthcheck:
+      # Over TCP: the image's setup server only listens on the socket.
+      test: mysql -h127.0.0.1 -ustent -pstent stent -e "SELECT 1"
+      interval: 2s
+      retries: 60
+  check:
+    build: .
+    image: stent-proto
+    command: bash check_mysql.sh
+    environment:
+      <<: *login
+      MYSQL_HOST: mysql
+    depends_on:
+      mysql: { condition: service_healthy }

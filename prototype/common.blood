@@ -1,0 +1,54 @@
+// Shared by sqlite.blood and mysql.blood: the model and the string helpers.
+
+pub struct User {
+    pub id: i64,
+    pub name: String,
+    pub score: f64,
+    pub email: Option<String>,
+}
+
+pub fn str_ptr(s: &str) -> *const u8 {
+    @unsafe { s as *const u8 }
+}
+
+// Copies n bytes from C memory. String has no from-bytes constructor and
+// push(byte as char) would re-encode bytes >= 0x80, so size it, then overwrite.
+pub fn copy_str(p: *const u8, n: usize) -> String {
+    let mut s: String = String.new();
+    let mut i: usize = 0;
+    while i < n {
+        s.push(' ');
+        i = i + 1;
+    }
+    let src: usize = @unsafe { p as usize };
+    let dst_ptr: *const u8 = str_ptr(s.as_str());
+    let dst: usize = @unsafe { dst_ptr as usize };
+    i = 0;
+    while i < n {
+        ptr_write_u8((dst + i) as u64, ptr_read_u8((src + i) as u64));
+        i = i + 1;
+    }
+    s
+}
+
+pub fn text(s: &str) -> String {
+    let mut o: String = String.new();
+    o.push_str(s);
+    o
+}
+
+pub fn print_users(users: &Vec<User>) {
+    println_int(users.len() as i32);
+    for u in users {
+        print_i64(u.id);
+        print_str(" | ");
+        print_str(u.name.as_str());
+        print_str(" | ");
+        print_str(f64_to_string(u.score));
+        print_str(" | ");
+        match &u.email {
+            Option.Some(e) => println_str(e.as_str()),
+            Option.None => println_str("NULL"),
+        }
+    }
+}
