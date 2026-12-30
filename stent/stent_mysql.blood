@@ -3,11 +3,13 @@
 // fail if the installed header disagrees.
 
 mod stent;
-use stent.{Step, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release,
+use stent.{Step, Tls, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release,
     parse_decimal, parse_date, parse_timestamp, value_text, all_fit, write_str, write_bytes, read_bytes, bytes_len};
 
 bridge "C" My {
     fn mysql_init(db: *mut u8) -> *mut u8;
+    fn mysql_options(db: *mut u8, option: i32, v: *const u8) -> i32;
+    fn mysql_get_ssl_cipher(db: *mut u8) -> *const u8;
     fn mysql_real_connect(db: *mut u8, host: *const u8, user: *const u8, pass: *const u8,
         name: *const u8, port: u32, socket: *const u8, flags: u64) -> *mut u8;
     fn mysql_set_character_set(db: *mut u8, name: *const u8) -> i32;
@@ -38,6 +40,11 @@ const MYSQL_DATA_TRUNCATED: i32 = 101;
 // Count the rows an UPDATE found, like the other databases, and not only those whose values
 // were different.
 const CLIENT_FOUND_ROWS: u64 = 2;
+
+const OPT_SSL_CA: i32 = 21;
+const OPT_SSL_MODE: i32 = 35;
+const SSL_REQUIRED: i32 = 3;
+const SSL_VERIFY_IDENTITY: i32 = 5;
 
 const TYPE_DOUBLE: i32 = 5;
 const TYPE_NULL: i32 = 6;
@@ -73,9 +80,10 @@ pub struct Mysql {
     error: String,
     open: bool, // in a transaction
     lost: bool, // a deadlock or timeout rolled it back, and the application has not done so yet
+    tls: Tls,
 }
 
-pub fn new() -> Mysql { Mysql { db: as_ptr(0), error: String.new(), open: false, lost: false } }
+pub fn new() -> Mysql { Mysql { db: as_ptr(0), error: String.new(), open: false, lost: false, tls: Tls.Preferred } }
 
 struct Binds { addr: u64, n: u64 }
 
@@ -148,6 +156,7 @@ fn common_error(code: i32) -> DbError {
     if code == 1205 || code == 1213 { return DbError.Conflict; } // lock wait timeout, deadlock
     // Client errors about the connection, access denied, too many connections, shutdown.
     if (code >= 2002 && code <= 2006) || code == 2013 || code == 2055 { return DbError.Connection; }
+    if code == 2026 || code == 2061 { return DbError.Connection; } // no TLS, or a login that needs it
     if code == 1040 || code == 1044 || code == 1045 || code == 1049 || code == 1053 { return DbError.Connection; }
     DbError.Other
 }
@@ -155,6 +164,34 @@ fn common_error(code: i32) -> DbError {
 fn is_zero(p: *mut u8) -> bool { addr_of(@unsafe { p as *const u8 }) == 0 }
 
 impl Mysql {
+    // For the next connect, and every one after it.
+    pub fn set_tls(&mut self, tls: Tls) { self.tls = tls; }
+
+    // Tells the client what self.tls asks for. False if it cannot do it.
+    fn use_tls(&mut self) -> bool {
+        let mut mode: i32 = SSL_REQUIRED;
+        match &self.tls {
+            Tls.Preferred => { return true; }
+            Tls.Encrypted => {}
+            Tls.Verified(ca) => {
+                mode = SSL_VERIFY_IDENTITY;
+                let path: String = c_text(ca.as_str());
+                if My.mysql_options(self.db, OPT_SSL_CA, str_ptr(path.as_str())) != 0 { return false; }
+            }
+        }
+        let cell: u64 = alloc(4);
+        if cell == 0 { return false; }
+        ptr_write_i32(cell, mode);
+        let p: *mut u8 = as_ptr(cell);
+        let rc: i32 = My.mysql_options(self.db, OPT_SSL_MODE, @unsafe { p as *const u8 });
+        release(cell);
+        rc == 0
+    }
+
+    fn is_protected(&self) -> bool {
+        match &self.tls { Tls.Preferred => true, _ => addr_of(My.mysql_get_ssl_cipher(self.db)) != 0 }
+    }
+
     pub fn connect(&mut self, host: &str, port: i32, user: &str, password: &str, database: &str) -> Result<i64, DbError> {
         self.close();
         let h: String = c_text(host);
@@ -164,9 +201,17 @@ impl Mysql {
         let utf8: String = c_text("utf8mb4");
         self.db = My.mysql_init(as_ptr(0));
         if is_zero(self.db) { return Result.Err(self.refuse(DbError.Other, "out of memory")); }
+        if !self.use_tls() {
+            self.close();
+            return Result.Err(self.refuse(DbError.Connection, "the client library cannot require TLS"));
+        }
         let ok: *mut u8 = My.mysql_real_connect(self.db, str_ptr(h.as_str()), str_ptr(u.as_str()),
             str_ptr(p.as_str()), str_ptr(d.as_str()), port as u32, @unsafe { 0 as *const u8 }, CLIENT_FOUND_ROWS);
         if !is_zero(ok) {
+            if !self.is_protected() {
+                self.close();
+                return Result.Err(self.refuse(DbError.Connection, "the connection is not encrypted"));
+            }
             if My.mysql_set_character_set(self.db, str_ptr(utf8.as_str())) == 0 {
                 // TIMESTAMP columns and NOW() are in the time zone of the session.
                 match self.plain("SET time_zone = '+00:00'") { Result.Ok(_) => { return Result.Ok(0); } Result.Err(_) => {} }

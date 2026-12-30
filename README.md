@@ -23,7 +23,8 @@ systems language with algebraic effects and generational memory safety.
 | One API and the same errors for the three databases | Works, in the ORM |
 | Transactions, and rows affected by each change | Works, in the ORM |
 | Dates, exact decimals, booleans and binary columns | Works, in the ORM |
-| Connection pool, required TLS, migrations and relations | Planned |
+| Required TLS, with the server's identity checked | Works, in the ORM |
+| Connection pool, migrations and relations | Planned |
 | A package you can import | Not possible yet: Blood has no packages, so you copy the files |
 
 ## The ORM

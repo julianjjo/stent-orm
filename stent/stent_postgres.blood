@@ -2,11 +2,12 @@
 // binary format, so that nothing is lost by printing and parsing it. Its numbers are big-endian.
 
 mod stent;
-use stent.{Step, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release,
+use stent.{Step, Tls, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release,
     parse_decimal, value_text, fits, all_fit, write_str, write_bytes, read_bytes, bytes_len};
 
 bridge "C" Pq {
-    fn PQconnectdb(conninfo: *const u8) -> *mut u8;
+    fn PQconnectdbParams(keywords: *mut u8, values: *mut u8, expand_dbname: i32) -> *mut u8;
+    fn PQsslInUse(db: *mut u8) -> i32;
     fn PQstatus(db: *mut u8) -> i32;
     fn PQerrorMessage(db: *mut u8) -> *const u8;
     fn PQfinish(db: *mut u8);
@@ -56,9 +57,10 @@ const EPOCH_MICROS: i64 = 946684800000000;
 pub struct Postgres {
     db: *mut u8,
     error: String,
+    tls: Tls,
 }
 
-pub fn new() -> Postgres { Postgres { db: as_ptr(0), error: String.new() } }
+pub fn new() -> Postgres { Postgres { db: as_ptr(0), error: String.new(), tls: Tls.Preferred } }
 
 // One block of n parameters: value pointers (8 bytes each), cells holding the values that are not
 // text or bytes (24), then types, lengths and formats (4 each), and last the bytes of every
@@ -195,6 +197,12 @@ fn common_error(state: &str) -> DbError {
     DbError.Other
 }
 
+// Both texts must end in \0 and outlive the list.
+fn set_option(list: u64, i: u64, name: &str, value: &str) {
+    ptr_write_u64(list + i * 8, addr_of(str_ptr(name)));
+    ptr_write_u64(list + 48 + i * 8, addr_of(str_ptr(value)));
+}
+
 fn parse_count(s: &str) -> i64 {
     let b: &[u8] = s.as_bytes();
     let mut n: i64 = 0;
@@ -207,14 +215,46 @@ fn parse_count(s: &str) -> i64 {
 }
 
 impl Postgres {
-    // conninfo is libpq's, such as "host=localhost dbname=app". What it leaves out comes from
-    // the PG* environment variables.
+    // For the next connect, and every one after it. Without it, sslmode in conninfo decides.
+    pub fn set_tls(&mut self, tls: Tls) { self.tls = tls; }
+
+    // conninfo is libpq's, such as "host=localhost dbname=app" or a postgresql:// address. What it
+    // leaves out comes from the PG* environment variables.
     pub fn connect(&mut self, conninfo: &str) -> Result<i64, DbError> {
         self.close();
-        let mut info: String = text(conninfo);
-        info.push_str(" client_encoding=UTF8\0");
-        self.db = Pq.PQconnectdb(str_ptr(info.as_str()));
+        // Names and values, each list with a zero at the end. libpq reads conninfo from dbname, and
+        // what comes after replaces what it says, so it cannot undo set_tls.
+        let list: u64 = alloc(96);
+        if list == 0 { return Result.Err(self.refuse(DbError.Other, "out of memory")); }
+        let info: String = c_text(conninfo);
+        set_option(list, 0, "dbname\0", info.as_str());
+        set_option(list, 1, "client_encoding\0", "UTF8\0");
+        let mut required: bool = true;
+        let mut ca: String = String.new();
+        match &self.tls {
+            Tls.Preferred => { required = false; }
+            Tls.Encrypted => set_option(list, 2, "sslmode\0", "require\0"),
+            Tls.Verified(path) => {
+                // libpq takes an empty value as not given, and would use another file.
+                if path.len() == 0 {
+                    release(list);
+                    return Result.Err(self.refuse(DbError.Connection, "Tls.Verified needs a CA file"));
+                }
+                ca = c_text(path.as_str());
+                set_option(list, 2, "sslmode\0", "verify-full\0");
+                set_option(list, 4, "sslrootcert\0", ca.as_str());
+            }
+        }
+        // With Kerberos, libpq would use its encryption instead, which sslmode says nothing about.
+        if required { set_option(list, 3, "gssencmode\0", "disable\0"); }
+        self.db = Pq.PQconnectdbParams(as_ptr(list), as_ptr(list + 48), 1);
+        release(list);
         if Pq.PQstatus(self.db) == 0 {
+            // libpq ignores sslmode on a Unix socket.
+            if required && Pq.PQsslInUse(self.db) == 0 {
+                self.close();
+                return Result.Err(self.refuse(DbError.Connection, "the connection is not encrypted"));
+            }
             // now() in a column without a time zone would be the local time of the server.
             let none: Vec<Value> = Vec.new();
             return self.execute("SET TIME ZONE 'UTC'", &none);

@@ -130,6 +130,31 @@ Reading the code first and marking it afterwards is not safe, not even in a tran
 hold what the model says), `BadQuery` and `Other` mean the same on every database. `db.message()`
 has the text.
 
+## Encrypted connections
+
+By default, the clients of MySQL and PostgreSQL encrypt if the server offers it, and otherwise
+send everything in plain text without saying so. `set_tls`, before `connect`, makes that an error:
+
+```blood
+let mut db: Postgres = stent_postgres.new();
+db.set_tls(Tls.Verified(text("/etc/myapp/db-ca.pem")));
+let r: Result<i64, DbError> = db.connect("host=db.example.com dbname=app user=app");
+```
+
+| | Someone who listens | Someone who poses as the server |
+|---|---|---|
+| `Tls.Preferred`, the default | Can read everything if there is no TLS | Can read and change everything |
+| `Tls.Encrypted` | Cannot read | Can read and change everything |
+| `Tls.Verified(ca_file)` | Cannot read | Cannot connect |
+
+**Use `Verified` for anything that matters, such as logins.** `Encrypted` does not check who
+answers. `Verified` needs the certificate of the authority that signed the server's, which managed
+databases let you download, and `connect` must use the host name that the server's certificate has.
+
+If the connection cannot be what you asked for, `connect` returns `DbError.Connection`. In
+PostgreSQL, `set_tls` wins over `sslmode` in the connection text and in the environment. A Unix
+socket is not encrypted, so PostgreSQL refuses it with both. SQLite has no connection to protect.
+
 ## Frameworks, pools and tests
 
 Application code receives `db: &mut dyn Database` and never names a database. `Database` is a trait
@@ -151,7 +176,7 @@ the client library as [`prototype/Dockerfile`](../prototype/Dockerfile) does. Bu
 
 ```
 docker compose -f stent/compose.yml run --build --rm test
-docker compose -f stent/compose.yml down
+docker compose -f stent/compose.yml down -v
 ```
 
 `contract.blood` is what every driver must do, and runs on each database. A new driver should pass
