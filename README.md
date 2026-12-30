@@ -1,0 +1,118 @@
+# stent-orm
+
+[![CI](https://github.com/julianjjo/stent-orm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/julianjjo/stent-orm/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+**An ORM in the making for the [Blood](https://github.com/jkindrix/blood) programming language.**
+
+Several unrelated languages are called Blood. This project is for `jkindrix/blood`, a research
+systems language with algebraic effects and generational memory safety.
+
+> **There is no ORM to install yet.** The repository holds a working prototype that proves Blood
+> can talk to SQLite, MySQL and PostgreSQL. The ORM will be built on what it taught us.
+
+## Status
+
+| | State |
+|---|---|
+| Create a table, insert and query from Blood, on SQLite, MySQL and PostgreSQL | Works, in the prototype |
+| Bound parameters, so values never become part of the SQL text | Works, in the prototype |
+| 64-bit integers, floats, UTF-8 text and optional (`NULL`) columns | Works, in the prototype |
+| Defining your own models | Planned. The prototype has one fixed `User` model |
+| One API for the three databases | Planned. Each program has its own functions and handwritten SQL |
+| A package you can import | Planned |
+
+The API has not been designed, so there is no example of it here.
+
+## Try the prototype
+
+You need Git and Docker with Compose. Blood's compiler binary only runs on Linux x86-64, so
+everything runs in containers, and the first build downloads the compiler and the database
+clients.
+
+```
+git clone https://github.com/julianjjo/stent-orm.git
+cd stent-orm
+```
+
+**SQLite**
+
+```
+docker build -t stent-proto prototype
+docker run --rm stent-proto
+```
+
+It prints the rows it read back, then two errors caused on purpose:
+
+```
+2
+1 | Ana Muñoz 🩸 | 9.5 | ana@example.com
+9007199254740993 | x'); DROP TABLE users;-- | 7.25 | NULL
+expected error 19: UNIQUE constraint failed: users.id
+expected error 1: near "SELEC": syntax error
+PASS
+```
+
+`PASS` means that the output was the expected one and that the database's own command-line client
+read the same data.
+
+**MySQL and PostgreSQL**
+
+These start throwaway servers, and the last command removes them:
+
+```
+docker compose -f prototype/compose.yml run --build --rm check
+docker compose -f prototype/compose.yml run --build --rm check-postgres
+docker compose -f prototype/compose.yml down
+```
+
+## What the code looks like
+
+From [`prototype/sqlite.blood`](prototype/sqlite.blood), where `insert` and `select_min_score` are
+written by hand for `User`. Writing them for you is the ORM's job:
+
+```blood
+let u1: User = User { id: 1, name: text("Ana Muñoz 🩸"), score: 9.5, email: Option.Some(text("ana@example.com")) };
+match insert(db, &u1) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+```
+
+```blood
+let users: Vec<User> = match select_min_score(db, 5.0) {
+    Result.Ok(v) => v,
+    Result.Err(e) => { return Result.Err(e); }
+};
+print_users(&users);
+```
+
+Errors are matched by hand because `?` does not propagate them in the compiler version used here.
+
+## How it works
+
+Each program calls the database's C client library (`libsqlite3`, `libmysqlclient` or `libpq`)
+directly through Blood's foreign function interface, with no C code in between.
+
+| File in [`prototype/`](prototype) | Purpose |
+|---|---|
+| `sqlite.blood`, `mysql.blood`, `postgres.blood` | The same demo for each database |
+| `common.blood` | The `User` model and shared helpers |
+| `check.sh`, `check_mysql.sh`, `check_postgres.sh` | Build and run a demo, then verify its result |
+| `Dockerfile`, `compose.yml` | The compiler at a pinned commit, and the database servers |
+
+The [prototype notes](prototype/README.md) cover the tested versions, how the three databases
+differ, the compiler bugs found along the way and what they mean for the ORM's design.
+
+## Limitations
+
+- **Not for production.** This is a prototype, and Blood itself is a pre-release research compiler.
+- **Linux x86-64 only**, because of the compiler. On Windows, use Docker or WSL.
+- **You configure the linking.** Blood cannot declare which C libraries a program needs. The
+  [`Dockerfile`](prototype/Dockerfile) shows how the prototype does it.
+
+## Contributing
+
+Issues and pull requests are welcome. `main` is protected, so every change goes through a pull
+request, in English. [CONTRIBUTING.md](CONTRIBUTING.md) has the steps.
+
+## License
+
+[MIT](LICENSE)
