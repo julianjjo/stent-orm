@@ -32,6 +32,18 @@ pub enum DbError {
     Connection,
     Mismatch,    // a column does not hold what the model says
     BadQuery,    // the ORM refused to build the SQL, such as for an invalid name
+    Timeout,     // the server stopped it for taking too long, and nothing of it was saved
+}
+
+// The time limits of a connection, in seconds. 0 is no limit.
+pub struct Limits { pub connect: i64, pub query: i64 }
+
+pub fn limits(connect: i64, query: i64) -> Limits { Limits { connect: limit(connect), query: limit(query) } }
+// Up to 23 days, which is what fits in the milliseconds of the servers.
+fn limit(seconds: i64) -> i64 {
+    if seconds < 0 { return 0; }
+    if seconds > 2000000 { return 2000000; }
+    seconds
 }
 
 // How a database writes placeholders and quotes names.
@@ -209,7 +221,7 @@ pub fn parse_decimal(s: &str) -> Option<Decimal> {
     Option.Some(Decimal { units: if negative { 0 - units } else { units }, scale: scale })
 }
 
-fn pad(out: &mut String, n: i64, width: usize) {
+pub fn pad(out: &mut String, n: i64, width: usize) {
     let s: &str = i64_to_string(n);
     let mut i: usize = s.len();
     while i < width { out.push('0'); i = i + 1; }

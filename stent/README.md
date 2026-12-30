@@ -208,9 +208,39 @@ A program that ends soon needs none of this. In one that does not:
 `contract.blood` runs 600 requests on each database, with rows, errors and transactions, and fails if
 the memory grows.
 
+## Time limits
+
+Without them, a server that stops answering would block the program for ever. `set_timeouts`, before
+`connect`, changes them:
+
+```blood
+let mut db: Postgres = stent_postgres.new();
+db.set_timeouts(5, 600); // seconds to connect, and for each statement
+```
+
+They are 10 and 60 seconds if you do not call it, and 0 is no limit. What takes long, such as a report
+or a change to a large table, needs its own connection or pool with a longer limit.
+
+| | `DbError` | The connection | The statement |
+|---|---|---|---|
+| The server stops it at the limit | `Timeout` | Still works | Nothing was saved |
+| No answer 5 seconds after the limit | `Connection` | Closed | **It may have been done or not** |
+
+- PostgreSQL stops any statement at the limit, and MySQL only a `SELECT`. **An `UPDATE` in MySQL that takes
+  longer is the second case**, and the server can still finish it. Check before you do it again, or
+  make it something that can be done twice, like the one-time code above.
+- If the connection is lost in the `COMMIT` of a transaction, it is not known either. Before that,
+  nothing of the transaction is saved.
+- A pool replaces the connections that were closed. `connect` opens again one that is not in a pool.
+- Waiting for a lock counts. In MySQL that is `Conflict`, after the limit or 50 seconds, whichever is less.
+- The limits replace the server's own `statement_timeout` and `max_execution_time`.
+- With several addresses in the `host` of PostgreSQL, the limit to connect is for each one.
+
+SQLite has no server. It waits 5 seconds for a lock and then returns `Conflict`.
+
 ## Errors
 
-`Duplicate`, `Constraint`, `Conflict` (try again), `Connection`, `Mismatch` (the column does not
+`Duplicate`, `Constraint`, `Conflict` (try again), `Connection`, `Timeout`, `Mismatch` (the column does not
 hold what the model says), `BadQuery` and `Other` mean the same on every database. `db.message()`
 has the text.
 

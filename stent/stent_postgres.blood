@@ -2,7 +2,7 @@
 // binary format, so that nothing is lost by printing and parsing it. Its numbers are big-endian.
 
 mod stent;
-use stent.{Step, Tls, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, c_alloc, release, enter, leave, free_buffer, free_table, free_text, settle_list, view, set_text, the_same,
+use stent.{Step, Tls, Limits, limits, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, c_alloc, release, enter, leave, free_buffer, free_table, free_text, free_values, settle_list, view, set_text, the_same, pad,
     parse_decimal, value_text, fits, all_fit, write_str, write_bytes, read_bytes, bytes_len};
 
 bridge "C" Pq {
@@ -11,8 +11,15 @@ bridge "C" Pq {
     fn PQstatus(db: *mut u8) -> i32;
     fn PQerrorMessage(db: *mut u8) -> *const u8;
     fn PQfinish(db: *mut u8);
-    fn PQexecParams(db: *mut u8, sql: *const u8, n: i32, types: *mut u8, values: *mut u8,
-        lengths: *mut u8, formats: *mut u8, result_format: i32) -> *mut u8;
+    fn PQsetnonblocking(db: *mut u8, on: i32) -> i32;
+    fn PQsendQueryParams(db: *mut u8, sql: *const u8, n: i32, types: *mut u8, values: *mut u8,
+        lengths: *mut u8, formats: *mut u8, result_format: i32) -> i32;
+    fn PQflush(db: *mut u8) -> i32;
+    fn PQsocket(db: *mut u8) -> i32;
+    fn PQconsumeInput(db: *mut u8) -> i32;
+    fn PQisBusy(db: *mut u8) -> i32;
+    fn PQgetResult(db: *mut u8) -> *mut u8;
+    fn poll(fds: *mut u8, n: u64, ms: i32) -> i32;
     fn PQresultStatus(res: *mut u8) -> i32;
     fn PQresultErrorField(res: *mut u8, field: i32) -> *const u8;
     fn PQcmdStatus(res: *mut u8) -> *const u8;
@@ -29,6 +36,9 @@ bridge "C" Pq {
 
 const PGRES_COMMAND_OK: i32 = 1;
 const PGRES_TUPLES_OK: i32 = 2;
+const PGRES_COPY_OUT: i32 = 3;
+const PGRES_COPY_IN: i32 = 4;
+const CONNECTION_BAD: i32 = 1;
 const DIAG_SQLSTATE: i32 = 67; // 'C'
 const DIAG_MESSAGE: i32 = 77; // 'M'
 const TEXT: i32 = 0;
@@ -50,6 +60,9 @@ const OID_TIMESTAMP: i32 = 1114;
 const OID_TIMESTAMPTZ: i32 = 1184;
 const OID_NUMERIC: i32 = 1700;
 
+const GRACE: i64 = 5; // seconds for the server to stop a statement and say so
+const SLICE: i64 = 100; // milliseconds
+
 // PostgreSQL counts from 2000-01-01, and a Date and a Timestamp from 1970-01-01.
 const EPOCH_DAYS: i64 = 10957;
 const EPOCH_MICROS: i64 = 946684800000000;
@@ -58,9 +71,11 @@ pub struct Postgres {
     db: *mut u8,
     error: String,
     tls: Tls,
+    limits: Limits,
+    cut: bool, // the connection was lost in a transaction, and the application has not ended it yet
 }
 
-pub fn new() -> Postgres { Postgres { db: as_ptr(0), error: String.new(), tls: Tls.Preferred } }
+pub fn new() -> Postgres { Postgres { db: as_ptr(0), error: String.new(), tls: Tls.Preferred, limits: limits(10, 60), cut: false } }
 
 // One block of n parameters: value pointers (8 bytes each), cells holding the values that are not
 // text or bytes (24), then types, lengths and formats (4 each), and last the bytes of every
@@ -193,6 +208,7 @@ fn common_error(state: &str) -> DbError {
     if starts_with(state, "23505") { return DbError.Duplicate; }
     if starts_with(state, "23") { return DbError.Constraint; }
     if starts_with(state, "40") || starts_with(state, "55P03") { return DbError.Conflict; }
+    if starts_with(state, "57014") { return DbError.Timeout; }
     // No state means that the error is the client's: the connection was lost.
     if state.len() == 0 || starts_with(state, "57P") { return DbError.Connection; }
     if starts_with(state, "08") && !starts_with(state, "08P01") { return DbError.Connection; }
@@ -202,7 +218,7 @@ fn common_error(state: &str) -> DbError {
 // Both texts must end in \0 and outlive the list.
 fn set_option(list: u64, i: u64, name: &str, value: &str) {
     ptr_write_u64(list + i * 8, addr_of(str_ptr(name)));
-    ptr_write_u64(list + 48 + i * 8, addr_of(str_ptr(value)));
+    ptr_write_u64(list + 56 + i * 8, addr_of(str_ptr(value)));
 }
 
 fn parse_count(s: &str) -> i64 {
@@ -220,6 +236,10 @@ impl Postgres {
     // For the next connect, and every one after it. Without it, sslmode in conninfo decides.
     pub fn set_tls(&mut self, tls: Tls) { self.tls = tls; }
 
+    // For the next connect, and every one after it, in seconds. 0 is no limit. connect_timeout in
+    // conninfo wins over the first.
+    pub fn set_timeouts(&mut self, connect: i64, query: i64) { self.limits = limits(connect, query); }
+
     // conninfo is libpq's, such as "host=localhost dbname=app" or a postgresql:// address. What it
     // leaves out comes from the PG* environment variables.
     pub fn connect(&mut self, conninfo: &str) -> Result<i64, DbError> {
@@ -233,33 +253,39 @@ impl Postgres {
         self.close();
         // Names and values, each list with a zero at the end. libpq reads conninfo from dbname, and
         // what comes after replaces what it says, so it cannot undo set_tls.
-        let list: u64 = c_alloc(96);
+        let list: u64 = c_alloc(112);
         if list == 0 { return Result.Err(self.refuse(DbError.Other, "out of memory")); }
         let mut info: String = c_text(conninfo);
-        set_option(list, 0, "dbname\0", view(&info));
-        set_option(list, 1, "client_encoding\0", "UTF8\0");
+        let mut wait: String = String.new();
+        pad(&mut wait, self.limits.connect, 0);
+        wait.push('\0');
+        set_option(list, 0, "connect_timeout\0", view(&wait));
+        set_option(list, 1, "dbname\0", view(&info));
+        set_option(list, 2, "client_encoding\0", "UTF8\0");
         let mut required: bool = true;
         let mut ca: String = String.new();
         match &self.tls {
             Tls.Preferred => { required = false; }
-            Tls.Encrypted => set_option(list, 2, "sslmode\0", "require\0"),
+            Tls.Encrypted => set_option(list, 3, "sslmode\0", "require\0"),
             Tls.Verified(path) => {
                 // libpq takes an empty value as not given, and would use another file.
                 if path.len() == 0 {
                     release(list);
                     free_text(&mut info);
+                    free_buffer(&wait);
                     return Result.Err(self.refuse(DbError.Connection, "Tls.Verified needs a CA file"));
                 }
                 ca = c_text(view(&path));
-                set_option(list, 2, "sslmode\0", "verify-full\0");
-                set_option(list, 4, "sslrootcert\0", view(&ca));
+                set_option(list, 3, "sslmode\0", "verify-full\0");
+                set_option(list, 5, "sslrootcert\0", view(&ca));
             }
         }
         // With Kerberos, libpq would use its encryption instead, which sslmode says nothing about.
-        if required { set_option(list, 3, "gssencmode\0", "disable\0"); }
-        self.db = Pq.PQconnectdbParams(as_ptr(list), as_ptr(list + 48), 1);
+        if required { set_option(list, 4, "gssencmode\0", "disable\0"); }
+        self.db = Pq.PQconnectdbParams(as_ptr(list), as_ptr(list + 56), 1);
         release(list);
         free_text(&mut info);
+        free_buffer(&wait);
         free_text(&mut ca);
         if Pq.PQstatus(self.db) == 0 {
             // libpq ignores sslmode on a Unix socket.
@@ -267,9 +293,7 @@ impl Postgres {
                 self.close();
                 return Result.Err(self.refuse(DbError.Connection, "the connection is not encrypted"));
             }
-            // now() in a column without a time zone would be the local time of the server.
-            let none: Vec<Value> = Vec.new();
-            return self.execute("SET TIME ZONE 'UTC'", &none);
+            if Pq.PQsetnonblocking(self.db, 1) == 0 { return self.settings(); }
         }
         set_text(&mut self.error, c_str(Pq.PQerrorMessage(self.db)));
         self.close();
@@ -279,6 +303,65 @@ impl Postgres {
     pub fn close(&mut self) {
         Pq.PQfinish(self.db);
         self.db = as_ptr(0);
+        self.cut = false;
+    }
+
+    // Closes a connection that is of no use, as nobody knows what the server will do.
+    fn drop(&mut self) {
+        let open: bool = self.in_transaction();
+        self.close();
+        self.cut = open;
+    }
+
+    fn settings(&mut self) -> Result<i64, DbError> {
+        let mut params: Vec<Value> = Vec.new();
+        params.push(Value.Int(self.limits.query * 1000));
+        // now() in a column without a time zone would be the local time of the server.
+        let r: Result<i64, DbError> = self.execute("SELECT set_config('TimeZone', 'UTC', false), set_config('statement_timeout', $1::int8::text, false)", &params);
+        free_values(&mut params);
+        r
+    }
+
+    // Waits for the next result, and says if it is there. The server stops a statement by itself at
+    // the limit, so no news for longer than that means that it, or the network, does not work.
+    fn wait(&mut self) -> bool {
+        let fd: u64 = c_alloc(8);
+        if fd == 0 { return false; }
+        let limit: i64 = if self.limits.query == 0 { 0 } else { (self.limits.query + GRACE) * 1000 };
+        let mut waited: i64 = 0;
+        let mut there: bool = true;
+        loop {
+            let sending: bool = Pq.PQflush(self.db) == 1;
+            // It fails if the connection was lost, which the result then says.
+            if Pq.PQisBusy(self.db) == 0 { break; }
+            if limit > 0 && waited >= limit { there = false; break; }
+            ptr_write_i32(fd, Pq.PQsocket(self.db));
+            // POLLIN and POLLOUT, which can only be waited for with something to send.
+            ptr_write_i32(fd + 4, if sending { 5 } else { 1 });
+            // By parts, because the TLS library can have the rest of an answer already, and then nothing
+            // more comes through the socket.
+            let ready: i32 = Pq.poll(as_ptr(fd), 1, SLICE as i32);
+            if ready > 0 { waited = 0; } else { waited = waited + SLICE; }
+            if Pq.PQconsumeInput(self.db) == 0 { break; }
+        }
+        release(fd);
+        there
+    }
+
+    // Like PQexecParams, which has no time limit. 0 if the time is up.
+    fn result(&mut self) -> *mut u8 {
+        let mut first: *mut u8 = as_ptr(0);
+        loop {
+            if !self.wait() { Pq.PQclear(first); return as_ptr(0); }
+            let next: *mut u8 = Pq.PQgetResult(self.db);
+            if is_zero(next) { return first; }
+            // After the error that ends a connection comes another, which only says that it ended.
+            if is_zero(first) { first = next; } else { Pq.PQclear(next); }
+            let status: i32 = Pq.PQresultStatus(first);
+            // It would go on for ever. start closes the connection.
+            if status == PGRES_COPY_OUT || status == PGRES_COPY_IN { return first; }
+        }
+        first
     }
 
     fn refuse(&mut self, e: DbError, msg: &str) -> DbError {
@@ -302,17 +385,30 @@ impl Postgres {
             i = i + 1;
         }
         let mut sql_nul: String = c_text(sql);
-        let res: *mut u8 = Pq.PQexecParams(self.db, str_ptr(view(&sql_nul)), p.n as i32,
+        let sent: i32 = Pq.PQsendQueryParams(self.db, str_ptr(view(&sql_nul)), p.n as i32,
             as_ptr(p.addr + p.n * 32), as_ptr(p.addr), as_ptr(p.addr + p.n * 36),
             as_ptr(p.addr + p.n * 40), BINARY);
+        let res: *mut u8 = if sent == 1 { self.result() } else { as_ptr(0) };
         release(p.addr);
         free_text(&mut sql_nul);
+        if is_zero(res) {
+            if sent == 1 { self.refuse(DbError.Connection, "the server does not answer, and may have run the statement or not"); }
+            else { set_text(&mut self.error, c_str(Pq.PQerrorMessage(self.db))); }
+            self.drop();
+            return Result.Err(DbError.Connection);
+        }
         let status: i32 = Pq.PQresultStatus(res);
+        if status == PGRES_COPY_OUT || status == PGRES_COPY_IN {
+            Pq.PQclear(res);
+            self.drop();
+            return Result.Err(self.refuse(DbError.Other, "COPY is not supported"));
+        }
         if status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK { return Result.Ok(res); }
         let mut state: String = c_str(Pq.PQresultErrorField(res, DIAG_SQLSTATE));
         set_text(&mut self.error, c_str(Pq.PQresultErrorField(res, DIAG_MESSAGE)));
         if self.error.len() == 0 { set_text(&mut self.error, c_str(Pq.PQerrorMessage(self.db))); }
         Pq.PQclear(res);
+        if Pq.PQstatus(self.db) == CONNECTION_BAD { self.drop(); }
         let e: DbError = common_error(view(&state));
         free_text(&mut state);
         Result.Err(e)
@@ -376,7 +472,10 @@ impl Postgres {
         };
         let committing: bool = match step { Step.Commit => true, _ => false };
         let none: Vec<Value> = Vec.new();
-        let res: *mut u8 = match self.start(sql, &none) {
+        let started: Result<*mut u8, DbError> = self.start(sql, &none);
+        // The server also ends the transaction when the connection is lost.
+        match step { Step.Rollback => { self.cut = false; } _ => {} }
+        let res: *mut u8 = match started {
             Result.Ok(r) => r,
             Result.Err(e) => { return Result.Err(e); }
         };
@@ -453,7 +552,7 @@ impl stent.Reusable for Postgres {
         let none: Vec<Value> = Vec.new();
         match self.execute("SELECT 1", &none) { Result.Ok(_) => true, Result.Err(_) => false }
     }
-    fn in_transaction(&self) -> bool { !is_zero(self.db) && Pq.PQtransactionStatus(self.db) != 0 }
+    fn in_transaction(&self) -> bool { self.cut || !is_zero(self.db) && Pq.PQtransactionStatus(self.db) != 0 }
     fn shut(&mut self) { self.close(); }
     fn database(&mut self) -> &mut dyn Database { self as &mut dyn Database }
 
@@ -464,6 +563,6 @@ impl stent.Reusable for Postgres {
         let none: Vec<Value> = Vec.new();
         // Locks, temporary tables and settings, also the one that connect made.
         match self.execute("DISCARD ALL", &none) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
-        self.execute("SET TIME ZONE 'UTC'", &none)
+        self.settings()
     }
 }
