@@ -26,6 +26,26 @@ database you care about.
 Tested with Blood `3ceccbd` (2026-12-12), Linux x86-64, SQLite 3.45.1, libmysqlclient 8.0.46,
 libpq 16.16.
 
+## Tests
+
+```
+docker compose -f prototype/compose.yml run --build --rm unit
+docker compose -f prototype/compose.yml down
+```
+
+runs every `#[test]` function in the `*_test.blood` files and fails if they run less than 90% of the
+lines of `common.blood`, `sqlite.blood`, `mysql.blood` and `postgres.blood`, without counting `demo`
+and `main`. It lists the lines that did not run. The minimum is `MIN_COVERAGE` in `compose.yml`.
+
+Only the `*_server_test` files need a server. To run the rest, or the ones you name, with no minimum:
+
+```
+docker run --rm stent-proto bash unit.sh
+docker run --rm stent-proto bash unit.sh sqlite_test
+```
+
+`unit.sh` explains why it does not use `blood test`, and how it measures coverage.
+
 ## How MySQL differs from SQLite
 
 - Parameters and result columns go through an array of `MYSQL_BIND` structs. `mysql.blood` writes

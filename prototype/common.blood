@@ -7,7 +7,9 @@ pub struct User {
     pub email: Option<String>,
 }
 
+// Never null: an empty String has no buffer, and the clients take a null pointer as NULL.
 pub fn str_ptr(s: &str) -> *const u8 {
+    if s.len() == 0 { return @unsafe { "\0" as *const u8 }; }
     @unsafe { s as *const u8 }
 }
 

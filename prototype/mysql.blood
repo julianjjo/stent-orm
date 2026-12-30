@@ -37,6 +37,7 @@ const MYSQL_DATA_TRUNCATED: i32 = 101;
 const CR_OUT_OF_MEMORY: i32 = 2008;
 const CR_INVALID_PARAMETER_NO: i32 = 2034;
 const CR_DATA_TRUNCATED: i32 = 2032;
+const ER_BAD_NULL: i32 = 1048;
 
 const TYPE_DOUBLE: i32 = 5;
 const TYPE_NULL: i32 = 6;
@@ -218,6 +219,8 @@ fn insert(c: &mut Conn, u: &User) -> Result<i32, i32> {
 
 // Reads the current row, whose columns are bound to b.
 fn read_user(st: *mut u8, b: &Binds) -> Result<User, i32> {
+    // A NULL leaves the previous row's value in the cell.
+    if column_is_null(b, 0) || column_is_null(b, 1) || column_is_null(b, 2) { return Result.Err(ER_BAD_NULL); }
     // Text is always "truncated" here; a number that does not fit is a real loss.
     if column_lost_data(b, 0) || column_lost_data(b, 2) { return Result.Err(CR_DATA_TRUNCATED); }
     let name: String = match column_str(st, b, 1) {
@@ -261,6 +264,7 @@ fn select_min_score(c: &mut Conn, min: f64) -> Result<Vec<User>, i32> {
     My.free(as_ptr(b.addr));
     if lost != 0 {
         My.mysql_stmt_close(st);
+        if lost == ER_BAD_NULL { return Result.Err(fail(c, lost, "NULL in a column the model requires")); }
         return Result.Err(fail(c, lost, "a column could not be read without losing data"));
     }
     if rc != MYSQL_NO_DATA { return Result.Err(stmt_fail(c, st)); }

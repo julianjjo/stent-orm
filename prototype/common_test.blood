@@ -1,0 +1,90 @@
+// Unit tests of common.blood. Run by unit.sh.
+
+fn addr(s: &str) -> u64 {
+    let a: usize = @unsafe { str_ptr(s) as usize };
+    a as u64
+}
+
+#[test]
+fn str_ptr_of_an_empty_string_is_not_null() {
+    let s: String = String.new();
+    assert(addr(s.as_str()) != 0);
+    assert_eq_int(ptr_read_u8(addr(s.as_str())) as i32, 0);
+}
+
+#[test]
+fn copy_str_of_zero_bytes_reads_nothing() {
+    let null: *const u8 = @unsafe { 0 as *const u8 };
+    assert_eq_usize(copy_str(null, 0).len(), 0);
+}
+
+#[test]
+fn copy_str_keeps_accents_and_emoji() {
+    let src: &str = "Ana Muñoz 🩸 日本";
+    let s: String = copy_str(str_ptr(src), src.len());
+    assert_eq_usize(s.len(), src.len());
+    assert_eq_str(s.as_str(), src);
+}
+
+#[test]
+fn copy_str_does_not_encode_high_bytes_again() {
+    // U+1FA78 is F0 9F A9 B8: every byte is >= 0x80.
+    let s: String = copy_str(str_ptr("🩸"), 4);
+    assert_eq_usize(s.len(), 4);
+    assert_eq_int(ptr_read_u8(addr(s.as_str())) as i32, 240);
+    assert_eq_int(ptr_read_u8(addr(s.as_str()) + 1) as i32, 159);
+    assert_eq_int(ptr_read_u8(addr(s.as_str()) + 2) as i32, 169);
+    assert_eq_int(ptr_read_u8(addr(s.as_str()) + 3) as i32, 184);
+}
+
+#[test]
+fn copy_str_stops_at_n() {
+    let s: String = copy_str(str_ptr("abcdef"), 3);
+    assert_eq_str(s.as_str(), "abc");
+}
+
+#[test]
+fn copy_str_goes_past_a_nul() {
+    let s: String = copy_str(str_ptr("a\0b"), 3);
+    assert_eq_usize(s.len(), 3);
+    assert_eq_int(ptr_read_u8(addr(s.as_str()) + 1) as i32, 0);
+    assert_eq_int(ptr_read_u8(addr(s.as_str()) + 2) as i32, 98);
+}
+
+#[test]
+fn copy_str_does_not_share_memory_with_the_source() {
+    let src: String = text("abc");
+    let s: String = copy_str(str_ptr(src.as_str()), 3);
+    ptr_write_u8(addr(src.as_str()), 122);
+    assert_eq_str(src.as_str(), "zbc");
+    assert_eq_str(s.as_str(), "abc");
+}
+
+#[test]
+fn copy_str_result_can_grow() {
+    let mut s: String = copy_str(str_ptr("abc"), 3);
+    s.push_str("def");
+    assert_eq_str(s.as_str(), "abcdef");
+}
+
+#[test]
+fn copy_str_of_a_long_text() {
+    let mut src: String = String.new();
+    let mut i: i32 = 0;
+    while i < 20000 {
+        src.push_str("ñ1🩸");
+        i = i + 1;
+    }
+    let s: String = copy_str(str_ptr(src.as_str()), src.len());
+    assert_eq_usize(s.len(), 140000);
+    assert(s.as_str() == src.as_str());
+}
+
+#[test]
+fn text_copies_the_content() {
+    let src: String = text("ñandú");
+    let s: String = text(src.as_str());
+    ptr_write_u8(addr(src.as_str()) + 2, 122);
+    assert_eq_str(s.as_str(), "ñandú");
+    assert_eq_usize(text("").len(), 0);
+}

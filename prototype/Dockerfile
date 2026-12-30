@@ -1,6 +1,6 @@
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    llvm-18 clang-18 libc6-dev binutils sqlite3 libsqlite3-dev mysql-client libmysqlclient-dev \
+    llvm-18 clang-18 libclang-rt-18-dev libc6-dev binutils sqlite3 libsqlite3-dev mysql-client libmysqlclient-dev \
     postgresql-client libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 # Blood has no releases: use the compiler binary it commits, pinned by commit and hash.

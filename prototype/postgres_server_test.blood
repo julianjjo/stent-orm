@@ -1,0 +1,141 @@
+// Tests of postgres.blood that need a server. Run by unit.sh in the `unit` service of compose.yml.
+// Each one works on its own temporary table, which hides the real `users`.
+
+fn code(r: Result<i32, i32>) -> i32 {
+    match r {
+        Result.Ok(_) => 0,
+        Result.Err(e) => e,
+    }
+}
+
+fn rows(r: Result<Vec<User>, i32>) -> Vec<User> {
+    match r {
+        Result.Ok(v) => v,
+        Result.Err(_) => panic("select failed"),
+    }
+}
+
+fn assert_select_fails(c: &mut Conn, sql: &str, state: &str) {
+    match select_users(c, sql, &params_new(0)) {
+        Result.Ok(_) => panic("the select worked"),
+        Result.Err(e) => assert_eq_int(e, 7),
+    }
+    assert_eq_str(c.state.as_str(), state);
+    assert(c.error.len() > 0);
+}
+
+fn connected(create: &str) -> Conn {
+    let mut c: Conn = Conn { db: Pq.PQconnectdb(str_ptr("client_encoding=UTF8\0")), state: String.new(), error: String.new() };
+    assert_eq_int(Pq.PQstatus(c.db), 0);
+    assert_eq_int(code(exec(&mut c, create, &params_new(0))), 0);
+    c
+}
+
+fn users_db() -> Conn {
+    connected("CREATE TEMPORARY TABLE users(id BIGINT PRIMARY KEY, name TEXT, score DOUBLE PRECISION, email TEXT)")
+}
+
+fn user(id: i64, name: &str, score: f64) -> User {
+    User { id: id, name: text(name), score: score, email: Option.None }
+}
+
+#[test]
+fn numbers_survive() {
+    let mut c: Conn = users_db();
+    let max: i64 = 9223372036854775807;
+    let min: i64 = -9223372036854775807 - 1;
+    assert_eq_int(code(insert(&mut c, &user(max, "max", 0.1))), 0);
+    assert_eq_int(code(insert(&mut c, &user(min, "min", -1234567.890625))), 0);
+    let v: Vec<User> = rows(select_min_score(&mut c, -2000000.0));
+    assert_eq_usize(v.len(), 2);
+    assert_eq_i64(v[0].id, min);
+    assert_eq_i64(v[1].id, max);
+    assert(v[0].score == -1234567.890625);
+    assert(v[1].score == 0.1);
+}
+
+#[test]
+fn texts_of_any_length_survive() {
+    let mut c: Conn = users_db();
+    let mut long: String = String.new();
+    let mut i: i32 = 0;
+    while i < 20000 {
+        long.push_str("ñ🩸'\\");
+        i = i + 1;
+    }
+    let first: User = User { id: 1, name: text(long.as_str()), score: 1.0, email: Option.Some(text(long.as_str())) };
+    let empty: User = User { id: 2, name: text(""), score: 1.0, email: Option.Some(text("")) };
+    assert_eq_int(code(insert(&mut c, &first)), 0);
+    assert_eq_int(code(insert(&mut c, &empty)), 0);
+    assert_eq_int(code(insert(&mut c, &user(3, "x", 1.0))), 0);
+    let v: Vec<User> = rows(select_min_score(&mut c, 0.0));
+    assert_eq_usize(v.len(), 3);
+    assert(v[0].name.as_str() == long.as_str());
+    assert_eq_usize(v[1].name.len(), 0);
+    match &v[1].email {
+        Option.Some(e) => assert_eq_usize(e.len(), 0),
+        Option.None => panic("empty email came back as NULL"),
+    }
+    match &v[2].email {
+        Option.Some(_) => panic("NULL email came back as text"),
+        Option.None => {}
+    }
+}
+
+#[test]
+fn text_with_a_nul_is_rejected_not_cut() {
+    let mut c: Conn = users_db();
+    assert_eq_int(code(insert(&mut c, &user(1, "a\0b", 1.0))), 7);
+    assert_eq_str(c.state.as_str(), "22021");
+    assert_eq_usize(rows(select_min_score(&mut c, 0.0)).len(), 0);
+}
+
+#[test]
+fn select_includes_the_minimum_and_orders_by_id() {
+    let mut c: Conn = users_db();
+    assert_eq_usize(rows(select_min_score(&mut c, 5.0)).len(), 0);
+    assert_eq_int(code(insert(&mut c, &user(30, "above", 5.5))), 0);
+    assert_eq_int(code(insert(&mut c, &user(20, "equal", 5.0))), 0);
+    assert_eq_int(code(insert(&mut c, &user(10, "below", 4.75))), 0);
+    let v: Vec<User> = rows(select_min_score(&mut c, 5.0));
+    assert_eq_usize(v.len(), 2);
+    assert_eq_i64(v[0].id, 20);
+    assert_eq_i64(v[1].id, 30);
+}
+
+#[test]
+fn the_connection_works_after_an_error() {
+    let mut c: Conn = users_db();
+    assert_eq_int(code(insert(&mut c, &user(1, "first", 1.0))), 0);
+    assert_eq_int(code(insert(&mut c, &user(1, "second", 1.0))), 7);
+    assert_eq_str(c.state.as_str(), "23505");
+    assert_eq_int(code(insert(&mut c, &user(2, "third", 1.0))), 0);
+    let v: Vec<User> = rows(select_min_score(&mut c, 0.0));
+    assert_eq_usize(v.len(), 2);
+    assert_eq_str(v[0].name.as_str(), "first");
+}
+
+#[test]
+fn null_in_each_required_column_is_an_error() {
+    let mut c: Conn = users_db();
+    assert_select_fails(&mut c, "SELECT NULL::bigint, 'a'::text, 1::float8, 'e'::text", "22004");
+    assert_select_fails(&mut c, "SELECT 1::bigint, NULL::text, 1::float8, 'e'::text", "22004");
+    assert_select_fails(&mut c, "SELECT 1::bigint, 'a'::text, NULL::float8, 'e'::text", "22004");
+}
+
+#[test]
+fn columns_that_do_not_match_the_model_are_an_error() {
+    let mut c: Conn = users_db();
+    assert_select_fails(&mut c, "SELECT 1::int, 'a'::text, 1::float8, 'e'::text", "42804");
+    assert_select_fails(&mut c, "SELECT 1::bigint, 2::bigint, 1::float8, 'e'::text", "42804");
+    assert_select_fails(&mut c, "SELECT 1::bigint, 'a'::text, 1::float4, 'e'::text", "42804");
+    assert_select_fails(&mut c, "SELECT 1::bigint, 'a'::text, 1::float8, 5::bigint", "42804");
+    assert_select_fails(&mut c, "SELECT 1::bigint, 'a'::text, 1::float8", "42804");
+    assert_select_fails(&mut c, "SELECT 1::bigint, 'a'::text, 1::float8, 'e'::text, 5", "42804");
+}
+
+#[test]
+fn a_table_that_does_not_exist_is_an_error() {
+    let mut c: Conn = users_db();
+    assert_select_fails(&mut c, "SELECT * FROM no_such_table", "42P01");
+}

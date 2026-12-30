@@ -1,0 +1,230 @@
+// Unit tests of sqlite.blood, against in-memory databases. Run by unit.sh.
+
+fn memory_db() -> *mut u8 {
+    match open(":memory:\0") {
+        Result.Ok(db) => db,
+        Result.Err(_) => panic("could not open :memory:"),
+    }
+}
+
+fn users_db() -> *mut u8 {
+    let db: *mut u8 = memory_db();
+    assert_eq_int(code(exec(db, "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, email TEXT)")), 0);
+    db
+}
+
+fn code(r: Result<i32, i32>) -> i32 {
+    match r {
+        Result.Ok(_) => 0,
+        Result.Err(e) => e,
+    }
+}
+
+fn select_code(r: Result<Vec<User>, i32>) -> i32 {
+    match r {
+        Result.Ok(_) => 0,
+        Result.Err(e) => e,
+    }
+}
+
+fn rows(r: Result<Vec<User>, i32>) -> Vec<User> {
+    match r {
+        Result.Ok(v) => v,
+        Result.Err(_) => panic("select failed"),
+    }
+}
+
+fn user(id: i64, name: &str, score: f64) -> User {
+    User { id: id, name: text(name), score: score, email: Option.None }
+}
+
+// SQLite refuses to close (5, SQLITE_BUSY) while a statement has not been finalized.
+fn close_without_leaks(db: *mut u8) {
+    assert_eq_int(Sq.sqlite3_close(db), 0);
+}
+
+#[test]
+fn open_reports_a_path_that_cannot_be_opened() {
+    match open("/no/such/dir/x.db\0") {
+        Result.Ok(_) => panic("opened"),
+        Result.Err(e) => assert_eq_int(e, 14),
+    }
+}
+
+#[test]
+fn bad_sql_returns_code_and_message() {
+    let db: *mut u8 = memory_db();
+    assert_eq_int(code(exec(db, "SELEC 1")), 1);
+    let msg: String = errmsg(db);
+    assert_eq_str(msg.as_str(), "near \"SELEC\": syntax error");
+    close_without_leaks(db);
+}
+
+#[test]
+fn exec_of_empty_sql_is_an_error() {
+    let db: *mut u8 = memory_db();
+    assert_eq_int(code(exec(db, "")), 21);
+    close_without_leaks(db);
+}
+
+#[test]
+fn exec_rejects_a_statement_that_returns_rows() {
+    let db: *mut u8 = memory_db();
+    assert_eq_int(code(exec(db, "SELECT 1")), SQLITE_ROW);
+    close_without_leaks(db);
+}
+
+#[test]
+fn insert_and_select_without_a_table_fail() {
+    let db: *mut u8 = memory_db();
+    assert_eq_int(code(insert(db, &user(1, "a", 1.0))), 1);
+    assert_eq_int(select_code(select_min_score(db, 0.0)), 1);
+    let msg: String = errmsg(db);
+    assert_eq_str(msg.as_str(), "no such table: users");
+    close_without_leaks(db);
+}
+
+#[test]
+fn duplicate_id_fails_and_keeps_the_first_row() {
+    let db: *mut u8 = users_db();
+    assert_eq_int(code(insert(db, &user(1, "first", 1.0))), 0);
+    assert_eq_int(code(insert(db, &user(1, "second", 2.0))), 19);
+    let v: Vec<User> = rows(select_min_score(db, 0.0));
+    assert_eq_usize(v.len(), 1);
+    assert_eq_str(v[0].name.as_str(), "first");
+    close_without_leaks(db);
+}
+
+#[test]
+fn an_insert_works_after_a_failed_one() {
+    let db: *mut u8 = users_db();
+    assert_eq_int(code(insert(db, &user(1, "a", 1.0))), 0);
+    assert_eq_int(code(insert(db, &user(1, "b", 1.0))), 19);
+    assert_eq_int(code(insert(db, &user(2, "c", 1.0))), 0);
+    assert_eq_usize(rows(select_min_score(db, 0.0)).len(), 2);
+    close_without_leaks(db);
+}
+
+#[test]
+fn select_on_an_empty_table_returns_no_rows() {
+    let db: *mut u8 = users_db();
+    assert_eq_usize(rows(select_min_score(db, 0.0)).len(), 0);
+    close_without_leaks(db);
+}
+
+#[test]
+fn select_includes_the_minimum_and_orders_by_id() {
+    // Without a primary key, rows come back in insertion order unless the query sorts them.
+    let db: *mut u8 = memory_db();
+    assert_eq_int(code(exec(db, "CREATE TABLE users(id INTEGER, name TEXT, score REAL, email TEXT)")), 0);
+    assert_eq_int(code(insert(db, &user(30, "above", 5.5))), 0);
+    assert_eq_int(code(insert(db, &user(20, "equal", 5.0))), 0);
+    assert_eq_int(code(insert(db, &user(10, "below", 4.75))), 0);
+    let v: Vec<User> = rows(select_min_score(db, 5.0));
+    assert_eq_usize(v.len(), 2);
+    assert_eq_i64(v[0].id, 20);
+    assert_eq_i64(v[1].id, 30);
+    close_without_leaks(db);
+}
+
+#[test]
+fn i64_limits_survive() {
+    let db: *mut u8 = users_db();
+    let max: i64 = 9223372036854775807;
+    let min: i64 = -9223372036854775807 - 1;
+    assert_eq_int(code(insert(db, &user(max, "max", 1.0))), 0);
+    assert_eq_int(code(insert(db, &user(min, "min", 1.0))), 0);
+    let v: Vec<User> = rows(select_min_score(db, 0.0));
+    assert_eq_usize(v.len(), 2);
+    assert_eq_i64(v[0].id, min);
+    assert_eq_i64(v[1].id, max);
+    close_without_leaks(db);
+}
+
+#[test]
+fn f64_keeps_every_digit() {
+    let db: *mut u8 = users_db();
+    assert_eq_int(code(insert(db, &user(1, "a", 0.1))), 0);
+    assert_eq_int(code(insert(db, &user(2, "b", -1234567.890625))), 0);
+    let v: Vec<User> = rows(select_min_score(db, -2000000.0));
+    assert_eq_usize(v.len(), 2);
+    assert(v[0].score == 0.1);
+    assert(v[1].score == -1234567.890625);
+    close_without_leaks(db);
+}
+
+#[test]
+fn text_survives_with_nul_accents_and_quotes() {
+    let db: *mut u8 = users_db();
+    assert_eq_int(code(insert(db, &user(1, "ñ\0🩸'\"; DROP TABLE users;--", 1.0))), 0);
+    let v: Vec<User> = rows(select_min_score(db, 0.0));
+    assert_eq_usize(v.len(), 1);
+    assert_eq_str(v[0].name.as_str(), "ñ\0🩸'\"; DROP TABLE users;--");
+    close_without_leaks(db);
+}
+
+#[test]
+fn empty_text_is_not_null() {
+    let db: *mut u8 = users_db();
+    let u: User = User { id: 1, name: text(""), score: 1.0, email: Option.Some(text("")) };
+    assert_eq_int(code(insert(db, &u)), 0);
+    assert_eq_int(code(insert(db, &user(2, "x", 1.0))), 0);
+    let v: Vec<User> = rows(select_min_score(db, 0.0));
+    assert_eq_usize(v.len(), 2);
+    assert_eq_usize(v[0].name.len(), 0);
+    match &v[0].email {
+        Option.Some(e) => assert_eq_usize(e.len(), 0),
+        Option.None => panic("empty email came back as NULL"),
+    }
+    match &v[1].email {
+        Option.Some(_) => panic("NULL email came back as text"),
+        Option.None => {}
+    }
+    close_without_leaks(db);
+}
+
+#[test]
+fn bind_text_out_of_range_is_an_error() {
+    let db: *mut u8 = memory_db();
+    match prepare(db, "SELECT ?") {
+        Result.Ok(st) => {
+            assert_eq_int(bind_text(st, 2, "x"), 25);
+            Sq.sqlite3_finalize(st);
+        }
+        Result.Err(_) => panic("prepare failed"),
+    }
+    close_without_leaks(db);
+}
+
+#[test]
+fn bind_text_copies_the_value() {
+    let db: *mut u8 = memory_db();
+    match prepare(db, "SELECT ?") {
+        Result.Ok(st) => {
+            let v: String = text("before");
+            assert_eq_int(bind_text(st, 1, v.as_str()), 0);
+            let a: usize = @unsafe { str_ptr(v.as_str()) as usize };
+            ptr_write_u8(a as u64, 88);
+            assert_eq_str(v.as_str(), "Xefore");
+            assert_eq_int(Sq.sqlite3_step(st), SQLITE_ROW);
+            let back: String = column_str(st, 0);
+            assert_eq_str(back.as_str(), "before");
+            Sq.sqlite3_finalize(st);
+        }
+        Result.Err(_) => panic("prepare failed"),
+    }
+    close_without_leaks(db);
+}
+
+#[test]
+fn an_error_while_reading_rows_is_not_a_short_result() {
+    // The first row is fine; computing the second one overflows.
+    let db: *mut u8 = memory_db();
+    assert_eq_int(code(exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)")), 0);
+    assert_eq_int(code(exec(db, "INSERT INTO t VALUES (1, 1), (2, -9223372036854775808)")), 0);
+    assert_eq_int(code(exec(db, "CREATE VIEW users AS SELECT id, 'a' AS name, 9.0 AS score, abs(n) AS email FROM t")), 0);
+    assert_eq_int(select_code(select_min_score(db, 0.0)), 1);
+    let msg: String = errmsg(db);
+    assert_eq_str(msg.as_str(), "integer overflow");
+    close_without_leaks(db);
+}
