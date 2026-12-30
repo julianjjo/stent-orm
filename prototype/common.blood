@@ -1,4 +1,4 @@
-// Shared by sqlite.blood and mysql.blood: the model and the string helpers.
+// Shared by the three programs: the model and the string helpers.
 
 pub struct User {
     pub id: i64,
