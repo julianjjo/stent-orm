@@ -30,7 +30,7 @@ fn report(db: &mut dyn Database, r: Result<i64, DbError>) -> bool {
 
 fn demo(db: &mut dyn Database) {
     let none: Vec<Value> = Vec.new();
-    // The ORM has no migrations yet. TEMPORARY tables disappear with the connection.
+    // TEMPORARY tables disappear with the connection. See migrations.blood for the ones that stay.
     let users: Result<i64, DbError> = db.execute("CREATE TEMPORARY TABLE users(id BIGINT PRIMARY KEY, name VARCHAR(100) NOT NULL, score DOUBLE PRECISION NOT NULL, email VARCHAR(100))", &none);
     if !report(db, users) { return; }
     let products: Result<i64, DbError> = db.execute("CREATE TEMPORARY TABLE products(sku VARCHAR(20) PRIMARY KEY, price DOUBLE PRECISION NOT NULL, stock BIGINT NOT NULL, weight DOUBLE PRECISION)", &none);

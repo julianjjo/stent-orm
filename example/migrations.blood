@@ -1,0 +1,31 @@
+// The changes to the tables of an application, in order. Add new ones at the end, and never change
+// one that was applied.
+
+mod stent_migrate;
+use stent_migrate.{Migrations};
+
+pub fn migrations() -> Migrations {
+    let mut m: Migrations = stent_migrate.new();
+
+    m.add("0001_plans")
+        .sql("CREATE TABLE plans(id BIGINT PRIMARY KEY, name VARCHAR(50) NOT NULL, price VARCHAR(20))")
+        .sql("INSERT INTO plans(id, name, price) VALUES (1, 'Free', '0'), (2, 'Team', '19.90')");
+
+    m.add("0002_plan_limits")
+        .sql("ALTER TABLE plans ADD COLUMN seats BIGINT NOT NULL DEFAULT 1")
+        .sql("CREATE INDEX plans_seats ON plans(seats)")
+        .sql("UPDATE plans SET seats = seats + 9 WHERE id = 2");
+
+    // The price is required, and the name cannot be repeated any more. SQLite cannot change a column,
+    // so it makes the table again.
+    m.add("0003_required_price")
+        .mysql("ALTER TABLE plans MODIFY price VARCHAR(20) NOT NULL")
+        .postgres("ALTER TABLE plans ALTER COLUMN price SET NOT NULL")
+        .sqlite("CREATE TABLE plans_new(id BIGINT PRIMARY KEY, name VARCHAR(50) NOT NULL, price VARCHAR(20) NOT NULL, seats BIGINT NOT NULL DEFAULT 1)")
+        .sqlite("INSERT INTO plans_new(id, name, price, seats) SELECT id, name, price, seats FROM plans")
+        .sqlite("DROP TABLE plans")
+        .sqlite("ALTER TABLE plans_new RENAME TO plans")
+        .sqlite("CREATE INDEX plans_seats ON plans(seats)")
+        .sql("CREATE UNIQUE INDEX plans_name ON plans(name)");
+    m
+}

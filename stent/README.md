@@ -2,7 +2,7 @@
 
 Define your own models, and use them on SQLite, MySQL and PostgreSQL with the same code.
 
-It is early: there are no migrations or relations yet.
+It is early: there are no relations yet.
 
 ## Models
 
@@ -109,7 +109,8 @@ So that wrong data is an error on the three databases, and not something that yo
   changed, with no error. The rest of the server's `sql_mode` stays.
 - **SQLite: foreign keys.** It ignores them unless each connection turns them on. `DROP TABLE` then also
   deletes the children declared `ON DELETE CASCADE`. To rebuild a table, run
-  `PRAGMA foreign_keys = OFF` before, outside a transaction, and `ON` after.
+  `PRAGMA foreign_keys = OFF` before, outside a transaction, and `ON` after. [Migrations](#migrations)
+  do it for you.
 
 ## Transactions
 
@@ -142,6 +143,81 @@ match updated {
 
 Reading the code first and marking it afterwards is not safe, not even in a transaction.
 `otp_race.sh` checks this with eight processes on each database.
+
+## Migrations
+
+The changes to the tables go in a list, in order. The database remembers which ones it has, in the
+table `stent_migrations`, and `run` applies the rest:
+
+```blood
+mod stent_migrate;
+use stent_migrate.{Migrations};
+
+pub fn migrations() -> Migrations {
+    let mut m: Migrations = stent_migrate.new();
+    m.add("0001_users")
+        .sql("CREATE TABLE users(id BIGINT PRIMARY KEY, name VARCHAR(100) NOT NULL)");
+    m.add("0002_user_email")
+        .sql("ALTER TABLE users ADD COLUMN email VARCHAR(100)")
+        .sql("CREATE UNIQUE INDEX users_email ON users(email)");
+    m
+}
+
+let applied: Result<i64, DbError> = stent_migrate.run(db, &migrations());
+```
+
+It returns how many it applied, and 0 if there was nothing to do, so it can run each time that the
+application starts. [`example/migrate.blood`](../example/migrate.blood) is a whole program.
+
+- **Each `sql` is one statement.** `sqlite`, `mysql` and `postgres` instead of `sql` are only for that
+  database. A migration with nothing for the current one counts as applied.
+- **Several processes can run it at once.** One applies each migration and the others wait, up to 60
+  seconds without progress, or what `m.set_wait(seconds)` says. Then the error is `Conflict`.
+- **Add at the end, and never change one that was applied.** Changing its SQL, even a space, renaming
+  it, or putting a new one before it is `Mismatch`, and nothing is applied. To undo something, add
+  another migration.
+- An older version of the program, without the newest migrations, still starts.
+- If the tables exist already, start with a migration that makes them with `IF NOT EXISTS`.
+- **Time limits apply**, also here. Give the connection a longer one, or none, with `set_timeouts(10, 0)`.
+
+### If one fails
+
+`run` stops there. `db.message()` says which statement failed, why, and what was saved:
+
+| | What was saved | The next `run` |
+|---|---|---|
+| SQLite, PostgreSQL | Nothing of that migration | Starts it again |
+| MySQL | **The statements before the one that failed**: MySQL cannot undo a `CREATE` or an `ALTER` | Goes on from the one that failed, which you can correct |
+| MySQL, if the program or the connection ended in the middle | **It is not known**: the server may have finished the statement | Is an error until you look. The message has the SQL for each case |
+
+So in MySQL, prefer migrations of one statement.
+
+### Changing a table in SQLite
+
+SQLite can add, rename and drop a column, and little else. For the rest, make another table, copy the
+rows, drop the first one and rename, in that order:
+
+```blood
+m.add("0003_required_email")
+    .sqlite("CREATE TABLE users_new(id BIGINT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)")
+    .sqlite("INSERT INTO users_new(id, name, email) SELECT id, name, email FROM users")
+    .sqlite("DROP TABLE users")
+    .sqlite("ALTER TABLE users_new RENAME TO users")
+    .sqlite("CREATE UNIQUE INDEX users_email ON users(email)") // they go with the old table
+    .mysql("ALTER TABLE users MODIFY email VARCHAR(100) NOT NULL")
+    .postgres("ALTER TABLE users ALTER COLUMN email SET NOT NULL");
+```
+
+With foreign keys on, that `DROP` would also delete the rows that point to the table with
+`ON DELETE CASCADE`. `run` turns them off meanwhile, and then checks that no row was left pointing to
+nothing.
+
+### What it does not do
+
+- Compare your models with the tables, or write the SQL.
+- `BEGIN` and `COMMIT` inside a migration, and what PostgreSQL does not allow in a transaction, such as
+  `CREATE INDEX CONCURRENTLY`. Run that one apart, with `db.execute`.
+- Triggers and procedures in MySQL, which it does not accept as prepared statements.
 
 ## Connection pool
 
@@ -300,7 +376,8 @@ make it in `load` with `stent.text` or `stent.copy_bytes`, and implement `releas
 
 ## Using it
 
-Blood has no packages: copy `stent.blood` and the driver you need next to your program, and link
+Blood has no packages: copy `stent.blood`, the driver you need and, if you use them,
+`stent_pool.blood` and `stent_migrate.blood` next to your program, and link
 the client library as [`prototype/Dockerfile`](../prototype/Dockerfile) does. Build with
 `blood build --no-parallel`: see below.
 
@@ -333,6 +410,9 @@ Found with the compiler pinned in the Dockerfile:
 - **Calling a generic function from another one**, if it does anything that depends on the type. It
   compiles, and crashes. So `find` and the others do that part themselves, and the rest is in functions
   that are not generic.
+- **Passing a function that is defined further down in the file**, such as to `transaction` or to the
+  `run` of a pool. It compiles, and crashes when it is called. Define it before the function that
+  passes it.
 - **Returning a reference to a variable of the function.** Blood allows it, but never frees that memory,
   and later takes others at the same address for old ones.
 - **Freeing a list or text that was read with `as_str`, `get`, `first` or `last`.** Blood remembers the
