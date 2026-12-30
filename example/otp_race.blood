@@ -8,7 +8,7 @@ mod stent_sqlite;
 mod stent_mysql;
 mod stent_postgres;
 mod otp;
-use stent.{Database, DbError, Value, text, all};
+use stent.{Database, DbError, Value, Timestamp, text, all};
 use stent_sqlite.{Sqlite};
 use stent_mysql.{Mysql};
 use stent_postgres.{Postgres};
@@ -32,15 +32,22 @@ fn run_sql(db: &mut dyn Database, sql: &str) {
 fn setup(db: &mut dyn Database, codes: i64) {
     run_sql(db, "DROP TABLE IF EXISTS otp_codes");
     run_sql(db, "DROP TABLE IF EXISTS otp_logins");
-    run_sql(db, "CREATE TABLE otp_codes(id BIGINT PRIMARY KEY, used BIGINT NOT NULL)");
+    run_sql(db, "CREATE TABLE otp_codes(id BIGINT PRIMARY KEY, used BOOLEAN NOT NULL, expires_at TIMESTAMP(6) NOT NULL)");
     // No unique key, so that a code used twice would show up here instead of failing.
     run_sql(db, "CREATE TABLE otp_logins(code_id BIGINT NOT NULL, worker BIGINT NOT NULL)");
-    let mut i: i64 = 1;
+    // Code 0 expired a second ago.
+    let mut i: i64 = 0;
     while i <= codes {
-        let c: Code = Code { id: i, used: 0 };
+        let left: i64 = if i == 0 { -1000000 } else { 300000000 };
+        let c: Code = Code { id: i, used: false, expires_at: Timestamp { micros: stent.now().micros + left } };
         let r: Result<i64, DbError> = stent.insert(db, &c);
         must(db, r);
         i = i + 1;
+    }
+    let late: Login = Login { code_id: 0, worker: 0 };
+    match otp.log_in(db, &late) {
+        Result.Ok(accepted) => { if accepted { panic("an expired code was accepted"); } }
+        Result.Err(_) => { println_str(db.message().as_str()); panic("setup failed") }
     }
 }
 

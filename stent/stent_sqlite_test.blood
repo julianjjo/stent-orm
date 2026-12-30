@@ -67,10 +67,6 @@ fn an_error_in_a_later_row_is_not_a_short_result() {
         Result.Ok(_) => panic("accepted"),
         Result.Err(e) => assert_eq_str(contract.error_name(e), "other"),
     }
-    match db.query("SELECT x'00'", &no_params()) {
-        Result.Ok(_) => panic("accepted"),
-        Result.Err(e) => assert_eq_str(contract.error_name(e), "mismatch"),
-    }
     assert_eq_int(Sq.sqlite3_close(db.db), 0);
 }
 

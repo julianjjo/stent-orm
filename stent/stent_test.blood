@@ -90,3 +90,116 @@ fn a_null_c_string_is_empty_text() {
     let s: String = c_str(@unsafe { 0 as *const u8 });
     assert_eq_usize(s.len(), 0);
 }
+
+fn day_text(s: &str) -> String { match parse_date(s) { Option.Some(d) => d.to_text(), Option.None => text("none") } }
+fn time_text(s: &str) -> String { match parse_timestamp(s) { Option.Some(t) => t.to_text(), Option.None => text("none") } }
+fn decimal_text(s: &str) -> String { match parse_decimal(s) { Option.Some(d) => d.to_text(), Option.None => text("none") } }
+
+#[test]
+fn every_day_from_year_1_to_9999_is_the_one_after_the_day_before() {
+    let mut y: i32 = 1; let mut m: i32 = 1; let mut d: i32 = 1;
+    let mut n: i64 = FIRST_DAY;
+    while n <= LAST_DAY {
+        let c: Calendar = calendar(n);
+        if c.year != y as i64 || c.month != m as i64 || c.day != d as i64 { println_i64(n); panic("wrong day"); }
+        if day_number(c.year, c.month, c.day) != n { println_i64(n); panic("wrong number"); }
+        let leap: bool = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let long: i32 = if m == 2 { if leap { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 };
+        d = d + 1;
+        if d > long { d = 1; m = m + 1; }
+        if m > 12 { m = 1; y = y + 1; }
+        n = n + 1;
+    }
+    assert_eq_int(y, 10000);
+    assert_eq_i64(day_number(1970, 1, 1), 0);
+}
+
+#[test]
+fn dates_that_do_not_exist_are_none() {
+    assert_eq_str(day_text("2024-02-29").as_str(), "2024-02-29");
+    assert_eq_str(day_text("0001-01-01").as_str(), "0001-01-01");
+    assert_eq_str(day_text("2023-02-29").as_str(), "none");
+    assert_eq_str(day_text("1900-02-29").as_str(), "none");
+    assert_eq_str(day_text("2024-04-31").as_str(), "none");
+    assert_eq_str(day_text("0000-00-00").as_str(), "none");
+    assert_eq_str(day_text("2024-13-01").as_str(), "none");
+    assert_eq_str(day_text("2024-1-01").as_str(), "none");
+    assert_eq_str(day_text("2024/01/01").as_str(), "none");
+    assert_eq_str(day_text("2024-01-0x").as_str(), "none");
+    assert_eq_str(day_text("").as_str(), "none");
+    let d: Date = match date(2026, 12, 30) { Option.Some(d) => d, Option.None => panic("date") };
+    assert(d.year() == 2026 && d.month() == 12 && d.day() == 30);
+}
+
+#[test]
+fn timestamps_are_utc_text_or_none() {
+    assert_eq_str(time_text("2026-12-30 14:05:09").as_str(), "2026-12-30 14:05:09");
+    assert_eq_str(time_text("2026-12-30T14:05:09.25Z").as_str(), "2026-12-30 14:05:09.250000");
+    assert_eq_str(time_text("1969-12-31 23:59:59.999999").as_str(), "1969-12-31 23:59:59.999999");
+    assert_eq_str(time_text("0001-01-01 00:00:00").as_str(), "0001-01-01 00:00:00");
+    assert_eq_str(time_text("2026-12-30").as_str(), "none");
+    assert_eq_str(time_text("2026-12-30 14:05:09.").as_str(), "none");
+    assert_eq_str(time_text("2026-12-30 14:05:09.1234567").as_str(), "none");
+    assert_eq_str(time_text("2026-12-30 14:05:09+02").as_str(), "none");
+    assert_eq_str(time_text("2026-12-30 14:05:09 02").as_str(), "none");
+    assert_eq_str(time_text("2026-12-30 24:00:00").as_str(), "none");
+    assert_eq_str(time_text("2026-12-30 14.05.09").as_str(), "none");
+    assert_eq_str(time_text("2026-02-30 14:05:09").as_str(), "none");
+    let t: Timestamp = Timestamp { micros: -1 };
+    assert_eq_str(t.date().to_text().as_str(), "1969-12-31");
+    assert(now().date().year() >= 2026);
+}
+
+#[test]
+fn decimals_are_exact_or_none() {
+    assert_eq_str(decimal_text("19.90").as_str(), "19.9");
+    assert_eq_str(decimal_text("-0.05").as_str(), "-0.05");
+    assert_eq_str(decimal_text("0").as_str(), "0");
+    assert_eq_str(decimal_text("-0.000").as_str(), "0");
+    assert_eq_str(decimal_text("0010.0100").as_str(), "10.01");
+    assert_eq_str(decimal_text("100").as_str(), "100");
+    assert_eq_str(decimal_text("1.00000000000000000000000").as_str(), "1");
+    assert_eq_str(decimal_text("9223372036854775807").as_str(), "9223372036854775807");
+    assert_eq_str(decimal_text("-9.223372036854775807").as_str(), "-9.223372036854775807");
+    assert_eq_str(decimal_text("9223372036854775808").as_str(), "none");
+    assert_eq_str(decimal_text("92233720368547758070").as_str(), "none");
+    assert_eq_str(decimal_text("922337203685477580700.1").as_str(), "none");
+    assert_eq_str(decimal_text("92233720368547758.0007").as_str(), "none");
+    assert_eq_str(decimal_text("0.0000000000000000001").as_str(), "none");
+    assert_eq_str(decimal_text("1e5").as_str(), "none");
+    assert_eq_str(decimal_text("1.2.3").as_str(), "none");
+    assert_eq_str(decimal_text("-").as_str(), "none");
+    assert_eq_str(decimal_text(".").as_str(), "none");
+    assert_eq_str(decimal_text("").as_str(), "none");
+    assert_eq_str(decimal_text("NaN").as_str(), "none");
+    let price: Decimal = Decimal { units: 1990, scale: 2 };
+    assert_eq_str(price.to_text().as_str(), "19.90");
+    match price.units_at(3) { Option.Some(n) => assert_eq_i64(n, 19900), Option.None => panic("units_at") }
+    match price.units_at(1) { Option.Some(n) => assert_eq_i64(n, 199), Option.None => panic("units_at") }
+    match price.units_at(0) { Option.Some(_) => panic("rounded"), Option.None => {} }
+    match price.units_at(18) { Option.Some(_) => panic("overflowed"), Option.None => {} }
+}
+
+fn loads<T: Column>(kind: &T, v: &Value) -> bool {
+    let mut ok: bool = true;
+    let _r: T = kind.load(v, &mut ok);
+    ok
+}
+
+#[test]
+fn a_value_of_another_type_is_not_converted() {
+    let half: Value = Value.Float(0.5);
+    let two: Value = Value.Int(2);
+    let word: Value = Value.Text(text("word"));
+    let on: bool = true;
+    let d: Decimal = Decimal { units: 0, scale: 0 };
+    let day: Date = Date { days: 0 };
+    let t: Timestamp = Timestamp { micros: 0 };
+    let b: Vec<u8> = Vec.new();
+    assert(loads(&d, &two));
+    assert(!loads(&on, &two) && !loads(&on, &half));
+    assert(!loads(&d, &half) && !loads(&d, &word));
+    assert(!loads(&day, &two) && !loads(&day, &word));
+    assert(!loads(&t, &two) && !loads(&t, &word));
+    assert(!loads(&b, &word));
+}

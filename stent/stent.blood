@@ -5,14 +5,20 @@ bridge "C" Libc {
     fn calloc(n: usize, size: usize) -> *mut u8;
     fn free(p: *mut u8);
     fn strlen(s: *const u8) -> usize;
+    fn clock_gettime(clock: i32, out: *mut u8) -> i32;
 }
 
 // What a column can hold on its way to or from a database.
 pub enum Value {
     Null,
+    Bool(bool),
     Int(i64),
     Float(f64),
+    Decimal(i64, i32), // the fields of a Decimal
     Text(String),
+    Bytes(Vec<u8>),
+    Date(i32),         // the field of a Date
+    Timestamp(i64),    // the field of a Timestamp
 }
 
 // The same error whatever the database. Database.message() has the details.
@@ -45,6 +51,237 @@ pub trait Database {
     fn transaction(&mut self, step: Step) -> Result<i64, DbError>;
     // The text of the last error. The ORM writes its own errors here too.
     fn message(&mut self) -> &mut String;
+}
+
+// ---- Dates and decimals ----
+
+// A day of the current calendar, also before 1582, between the years 1 and 9999.
+pub struct Date { pub days: i32 } // since 1970-01-01
+
+// A moment, always in UTC, between the years 1 and 9999.
+pub struct Timestamp { pub micros: i64 } // microseconds since 1970-01-01 00:00:00
+
+// An exact number, units / 10^scale: 19.90 is units 1990 and scale 2. Up to 18 digits, or 19 if
+// they fit in units, and a scale from 0 to 18. What does not fit is an error, never rounded.
+pub struct Decimal { pub units: i64, pub scale: i32 }
+
+const FIRST_DAY: i64 = -719162; // 0001-01-01
+const LAST_DAY: i64 = 2932896; // 9999-12-31
+const DAY_MICROS: i64 = 86400000000;
+
+struct Calendar { year: i64, month: i64, day: i64 }
+
+// Both ways count in years that start in March, so that the leap day is the last one, from
+// 0000-03-01. 146097 is the days in 400 years.
+fn calendar(days: i64) -> Calendar {
+    let z: i64 = days + 719468;
+    let era: i64 = z / 146097;
+    let d: i64 = z % 146097;
+    let y: i64 = (d - d / 1460 + d / 36524 - d / 146096) / 365;
+    let in_year: i64 = d - (365 * y + y / 4 - y / 100);
+    let m: i64 = (5 * in_year + 2) / 153;
+    let month: i64 = if m < 10 { m + 3 } else { m - 9 };
+    Calendar { year: era * 400 + y + (if month <= 2 { 1 } else { 0 }), month: month, day: in_year - (153 * m + 2) / 5 + 1 }
+}
+
+fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2 { year - 1 } else { year };
+    let m: i64 = if month > 2 { month - 3 } else { month + 9 };
+    y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719468
+}
+
+// None if there is no such day.
+pub fn date(year: i32, month: i32, day: i32) -> Option<Date> {
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return Option.None; }
+    let n: i64 = day_number(year as i64, month as i64, day as i64);
+    // February 30 is counted as a day of March.
+    if calendar(n).day != day as i64 { return Option.None; }
+    Option.Some(Date { days: n as i32 })
+}
+
+// 2026-12-30, or None.
+pub fn parse_date(s: &str) -> Option<Date> {
+    let b: &[u8] = s.as_bytes();
+    if b.len() != 10 { return Option.None; }
+    read_date(b)
+}
+
+fn read_date(b: &[u8]) -> Option<Date> {
+    if b[4] as i32 != 45 || b[7] as i32 != 45 { return Option.None; }
+    date(digits(b, 0, 4) as i32, digits(b, 5, 2) as i32, digits(b, 8, 2) as i32)
+}
+
+// The number written in n characters, or -1 if they are not all digits.
+fn digits(b: &[u8], from: usize, n: usize) -> i64 {
+    let mut r: i64 = 0;
+    let mut i: usize = from;
+    while i < from + n {
+        let c: i64 = b[i] as i64 - 48;
+        if c < 0 || c > 9 { return -1; }
+        r = r * 10 + c;
+        i = i + 1;
+    }
+    r
+}
+
+// 2026-12-30 14:05:00, with T instead of the space, up to 6 decimals and a final Z if wanted.
+// None for anything else, such as another time zone.
+pub fn parse_timestamp(s: &str) -> Option<Timestamp> {
+    let b: &[u8] = s.as_bytes();
+    let mut end: usize = b.len();
+    if end > 0 && b[end - 1] as i32 == 90 { end = end - 1; }
+    if end < 19 || end == 20 || end > 26 { return Option.None; }
+    let days: i64 = match read_date(b) { Option.Some(d) => d.days as i64, Option.None => { return Option.None; } };
+    let hour: i64 = digits(b, 11, 2);
+    let minute: i64 = digits(b, 14, 2);
+    let second: i64 = digits(b, 17, 2);
+    if (b[10] as i32 != 32 && b[10] as i32 != 84) || b[13] as i32 != 58 || b[16] as i32 != 58 { return Option.None; }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 { return Option.None; }
+    let mut fraction: i64 = 0;
+    if end > 19 {
+        fraction = digits(b, 20, end - 20);
+        if b[19] as i32 != 46 || fraction < 0 { return Option.None; }
+        let mut i: usize = end;
+        while i < 26 { fraction = fraction * 10; i = i + 1; }
+    }
+    Option.Some(Timestamp { micros: days * DAY_MICROS + (hour * 3600 + minute * 60 + second) * 1000000 + fraction })
+}
+
+pub fn now() -> Timestamp {
+    let at: u64 = alloc(16);
+    if at == 0 { panic("out of memory"); }
+    Libc.clock_gettime(0, as_ptr(at));
+    let micros: i64 = ptr_read_i64(at) * 1000000 + ptr_read_i64(at + 8) / 1000;
+    release(at);
+    Timestamp { micros: micros }
+}
+
+// A number such as -19.90, or None if it is not one or does not fit.
+pub fn parse_decimal(s: &str) -> Option<Decimal> {
+    let b: &[u8] = s.as_bytes();
+    let mut units: i64 = 0;
+    let mut scale: i32 = 0;
+    let mut zeros: i32 = 0; // decimals that only count if another digit follows
+    let mut point: bool = false;
+    let mut any: bool = false;
+    let negative: bool = b.len() > 0 && b[0] as i32 == 45;
+    let mut i: usize = if negative { 1 } else { 0 };
+    while i < b.len() {
+        let d: i64 = b[i] as i64 - 48;
+        i = i + 1;
+        if d == -2 && !point { point = true; }
+        else if d < 0 || d > 9 { return Option.None; }
+        else {
+            any = true;
+            if point && d == 0 { zeros = zeros + 1; }
+            else {
+                if point { scale = scale + zeros + 1; }
+                if scale > 18 { return Option.None; }
+                while zeros > 0 {
+                    if units > 922337203685477580 { return Option.None; }
+                    units = units * 10;
+                    zeros = zeros - 1;
+                }
+                if units > (9223372036854775807 - d) / 10 { return Option.None; }
+                units = units * 10 + d;
+            }
+        }
+    }
+    if !any { return Option.None; }
+    Option.Some(Decimal { units: if negative { 0 - units } else { units }, scale: scale })
+}
+
+fn pad(out: &mut String, n: i64, width: usize) {
+    let s: String = text(i64_to_string(n));
+    let mut i: usize = s.len();
+    while i < width { out.push('0'); i = i + 1; }
+    out.push_str(s.as_str());
+}
+
+impl Date {
+    pub fn year(&self) -> i32 { calendar(self.days as i64).year as i32 }
+    pub fn month(&self) -> i32 { calendar(self.days as i64).month as i32 }
+    pub fn day(&self) -> i32 { calendar(self.days as i64).day as i32 }
+    // 2026-12-30
+    pub fn to_text(&self) -> String {
+        let c: Calendar = calendar(self.days as i64);
+        let mut o: String = String.new();
+        pad(&mut o, c.year, 4);
+        o.push('-');
+        pad(&mut o, c.month, 2);
+        o.push('-');
+        pad(&mut o, c.day, 2);
+        o
+    }
+}
+
+impl Timestamp {
+    pub fn date(&self) -> Date { Date { days: day_of(self.micros) as i32 } }
+    // 2026-12-30 14:05:00, or 2026-12-30 14:05:00.250000. As text, they sort by time.
+    pub fn to_text(&self) -> String {
+        let day: i64 = day_of(self.micros);
+        let rest: i64 = self.micros - day * DAY_MICROS;
+        let second: i64 = rest / 1000000;
+        let d: Date = Date { days: day as i32 };
+        let mut o: String = d.to_text();
+        o.push(' ');
+        pad(&mut o, second / 3600, 2);
+        o.push(':');
+        pad(&mut o, second / 60 % 60, 2);
+        o.push(':');
+        pad(&mut o, second % 60, 2);
+        if rest % 1000000 != 0 { o.push('.'); pad(&mut o, rest % 1000000, 6); }
+        o
+    }
+}
+
+// Division rounds towards zero, and before 1970 the day is the one below.
+fn day_of(micros: i64) -> i64 {
+    let day: i64 = micros / DAY_MICROS;
+    if micros % DAY_MICROS < 0 { day - 1 } else { day }
+}
+
+impl Decimal {
+    // How many units it is with another scale, to do sums: 19.9 is 1990 with scale 2. None if it
+    // has more decimals than that, or does not fit.
+    pub fn units_at(&self, scale: i32) -> Option<i64> {
+        let mut units: i64 = self.units;
+        let mut s: i32 = self.scale;
+        while s < scale {
+            if units > 922337203685477580 || units < -922337203685477580 { return Option.None; }
+            units = units * 10;
+            s = s + 1;
+        }
+        while s > scale {
+            if units % 10 != 0 { return Option.None; }
+            units = units / 10;
+            s = s - 1;
+        }
+        Option.Some(units)
+    }
+
+    pub fn to_text(&self) -> String {
+        let n: String = text(i64_to_string(self.units));
+        let b: &[u8] = n.as_str().as_bytes();
+        let start: usize = if self.units < 0 { 1 } else { 0 };
+        let scale: usize = self.scale as usize;
+        let mut o: String = String.new();
+        if self.units < 0 { o.push('-'); }
+        let len: usize = b.len() - start;
+        if len <= scale {
+            o.push('0');
+            if scale > 0 { o.push('.'); }
+            let mut z: usize = len;
+            while z < scale { o.push('0'); z = z + 1; }
+        }
+        let mut i: usize = start;
+        while i < b.len() {
+            if i > start && b.len() - i == scale { o.push('.'); }
+            o.push(b[i] as char);
+            i = i + 1;
+        }
+        o
+    }
 }
 
 // ---- Models ----
@@ -97,21 +334,90 @@ impl Column for String {
     }
 }
 
-const LIST_NAMES: i32 = 0;
-const SAVE: i32 = 1;
-const LOAD: i32 = 2;
+// SQLite and MySQL have no booleans and keep them as 0 and 1.
+impl Column for bool {
+    fn save(&self) -> Value { Value.Bool(*self) }
+    fn load(&self, v: &Value, ok: &mut bool) -> bool {
+        match v {
+            Value.Bool(b) => b,
+            Value.Int(i) => { if i != 0 && i != 1 { *ok = false; } i == 1 }
+            _ => { *ok = false; false }
+        }
+    }
+}
 
-// Goes through the fields of a model, to list its columns, save them or load them.
+impl Column for Vec<u8> {
+    fn save(&self) -> Value { Value.Bytes(copy_bytes(self)) }
+    fn load(&self, v: &Value, ok: &mut bool) -> Vec<u8> {
+        let mut r: Vec<u8> = Vec.new();
+        match v { Value.Bytes(b) => { r = copy_bytes(&b); } _ => { *ok = false; } }
+        r
+    }
+}
+
+// SQLite has no type for the next three, so there they are text.
+
+impl Column for Decimal {
+    // In its shortest form, so that 1.50 and 1.5 are equal also as text.
+    fn save(&self) -> Value {
+        let mut units: i64 = self.units;
+        let mut scale: i32 = self.scale;
+        while scale > 0 && units % 10 == 0 { units = units / 10; scale = scale - 1; }
+        Value.Decimal(units, scale)
+    }
+    // Not from a Float, which has already lost the exact value.
+    fn load(&self, v: &Value, ok: &mut bool) -> Decimal {
+        let mut r: Decimal = Decimal { units: 0, scale: 0 };
+        match v {
+            Value.Decimal(units, scale) => { r = Decimal { units: units, scale: scale }; }
+            Value.Int(i) => { r.units = i; }
+            Value.Text(s) => { match parse_decimal(s.as_str()) { Option.Some(d) => { r = d; } Option.None => { *ok = false; } } }
+            _ => { *ok = false; }
+        }
+        r
+    }
+}
+
+impl Column for Date {
+    fn save(&self) -> Value { Value.Date(self.days) }
+    fn load(&self, v: &Value, ok: &mut bool) -> Date {
+        let mut r: Date = Date { days: 0 };
+        match v {
+            Value.Date(days) => { r.days = days; }
+            Value.Text(s) => { match parse_date(s.as_str()) { Option.Some(d) => { r = d; } Option.None => { *ok = false; } } }
+            _ => { *ok = false; }
+        }
+        r
+    }
+}
+
+impl Column for Timestamp {
+    fn save(&self) -> Value { Value.Timestamp(self.micros) }
+    fn load(&self, v: &Value, ok: &mut bool) -> Timestamp {
+        let mut r: Timestamp = Timestamp { micros: 0 };
+        match v {
+            Value.Timestamp(micros) => { r.micros = micros; }
+            Value.Text(s) => { match parse_timestamp(s.as_str()) { Option.Some(t) => { r = t; } Option.None => { *ok = false; } } }
+            _ => { *ok = false; }
+        }
+        r
+    }
+}
+
+// Goes through the fields of a model, to save them, load them or, if neither, list its columns.
+// Two booleans and not a constant for each mode: Blood sometimes fails to find a constant that is
+// used in a generic function, depending on the rest of the program (error E0801).
 pub struct Fields {
-    mode: i32,
+    saving: bool,
+    loading: bool,
     names: Vec<String>,
     values: Vec<Value>, // what was saved, or the row to load
     at: usize,
     bad: String, // the first column whose value did not fit
 }
 
-fn fields_new(mode: i32, row: Vec<Value>) -> Fields {
-    Fields { mode: mode, names: Vec.new(), values: row, at: 0, bad: String.new() }
+fn fields_new(saving: bool, loading: bool, row: Vec<Value>) -> Fields {
+    Fields { saving: saving, loading: loading, names: Vec.new(), values: row, at: 0, bad: String.new() }
 }
 
 // col and opt are functions, not methods of Fields, because Blood only checks T: Column on
@@ -120,7 +426,7 @@ fn fields_new(mode: i32, row: Vec<Value>) -> Fields {
 // A column that is never NULL.
 pub fn col<T: Column>(f: &mut Fields, name: &str, v: &T) -> T {
     let mut ok: bool = true;
-    if f.mode == LOAD {
+    if f.loading {
         let cell: Value = f.take();
         let r: T = v.load(&cell, &mut ok);
         f.check(name, ok);
@@ -128,9 +434,9 @@ pub fn col<T: Column>(f: &mut Fields, name: &str, v: &T) -> T {
     }
     f.names.push(text(name));
     let mut cell: Value = Value.Null;
-    if f.mode == SAVE { cell = v.save(); }
+    if f.saving { cell = v.save(); }
     let r: T = v.load(&cell, &mut ok);
-    if f.mode == SAVE { f.values.push(cell); }
+    if f.saving { f.values.push(cell); }
     r
 }
 
@@ -139,8 +445,8 @@ pub fn col<T: Column>(f: &mut Fields, name: &str, v: &T) -> T {
 // Blood does not check T: Column here. A type without it crashes the first time the model is used.
 pub fn opt<T: Column>(f: &mut Fields, name: &str, v: &Option<T>) -> Option<T> {
     let mut cell: Value = Value.Null;
-    if f.mode == LOAD { cell = f.take(); } else { f.names.push(text(name)); }
-    if f.mode == SAVE {
+    if f.loading { cell = f.take(); } else { f.names.push(text(name)); }
+    if f.saving {
         match v {
             Option.Some(x) => { cell = x.save(); }
             Option.None => {}
@@ -155,7 +461,7 @@ pub fn opt<T: Column>(f: &mut Fields, name: &str, v: &Option<T>) -> Option<T> {
         Value.Null => {}
         _ => { f.check(name, ok); r = Option.Some(loaded); }
     }
-    if f.mode == SAVE { f.values.push(cell); }
+    if f.saving { f.values.push(cell); }
     r
 }
 
@@ -237,11 +543,11 @@ struct Sql {
     out: String,
     params: Vec<Value>,
     dialect: Dialect,
-    bad_name: String, // the error to report if a name was refused
+    refused: String, // why it cannot run, or empty
 }
 
 fn sql_new(db: &mut dyn Database) -> Sql {
-    Sql { out: String.new(), params: Vec.new(), dialect: db.dialect(), bad_name: String.new() }
+    Sql { out: String.new(), params: Vec.new(), dialect: db.dialect(), refused: String.new() }
 }
 
 // Letters, digits and _, not starting with a digit. Everything else is refused, not escaped.
@@ -266,7 +572,7 @@ impl Sql {
     // quotes as a string, and a typo would go unnoticed; with backticks it is an error.
     fn name(&mut self, s: &str) {
         if !is_name(s) {
-            if self.bad_name.len() == 0 { self.bad_name = text("invalid name: "); self.bad_name.push_str(s); }
+            if self.refused.len() == 0 { self.refused = text("invalid name: "); self.refused.push_str(s); }
             return;
         }
         let quote: &str = match self.dialect { Dialect.Postgres => "\"", _ => "`" };
@@ -287,6 +593,13 @@ impl Sql {
         }
     }
 
+    // SQLite would compare decimals as text, where 9 is greater than 10.
+    fn is_text_order(&self, c: &Condition) -> bool {
+        let decimal: bool = match &c.value { Value.Decimal(_, _) => true, _ => false };
+        let sqlite: bool = match self.dialect { Dialect.Sqlite => true, _ => false };
+        decimal && sqlite && c.test.as_str() != " = " && c.test.as_str() != " <> "
+    }
+
     fn conditions(&mut self, q: &Query) {
         let mut first: bool = true;
         for c in &q.conditions {
@@ -294,7 +607,10 @@ impl Sql {
             first = false;
             self.name(c.column.as_str());
             self.add(c.test.as_str());
-            if c.has_value { self.param(&c.value); }
+            if c.has_value {
+                if self.is_text_order(c) { self.refused = text("SQLite cannot tell which decimal is greater, in column "); self.refused.push_str(c.column.as_str()); }
+                self.param(&c.value);
+            }
         }
     }
 }
@@ -308,8 +624,8 @@ fn fail(db: &mut dyn Database, e: DbError, what: &str, name: &str) -> DbError {
 }
 
 fn run(db: &mut dyn Database, sql: &Sql) -> Result<i64, DbError> {
-    if sql.bad_name.len() > 0 {
-        return Result.Err(fail(db, DbError.BadQuery, sql.bad_name.as_str(), ""));
+    if sql.refused.len() > 0 {
+        return Result.Err(fail(db, DbError.BadQuery, sql.refused.as_str(), ""));
     }
     db.execute(sql.out.as_str(), &sql.params)
 }
@@ -317,7 +633,7 @@ fn run(db: &mut dyn Database, sql: &Sql) -> Result<i64, DbError> {
 // ---- Operations ----
 
 pub fn insert<M: Model>(db: &mut dyn Database, m: &M) -> Result<i64, DbError> {
-    let mut f: Fields = fields_new(SAVE, Vec.new());
+    let mut f: Fields = fields_new(true, false, Vec.new());
     let _copy: M = m.map(&mut f);
     let mut sql: Sql = sql_new(db);
     sql.add("INSERT INTO ");
@@ -341,7 +657,7 @@ pub fn insert<M: Model>(db: &mut dyn Database, m: &M) -> Result<i64, DbError> {
 // Selects the columns of M, which can be a model or a DTO with only some of its columns.
 pub fn find<M: Model>(db: &mut dyn Database, q: &Query) -> Result<Vec<M>, DbError> {
     let kind: &M = only_type();
-    let mut cols: Fields = fields_new(LIST_NAMES, Vec.new());
+    let mut cols: Fields = fields_new(false, false, Vec.new());
     let _blank: M = kind.map(&mut cols);
     let mut sql: Sql = sql_new(db);
     let mut i: usize = 0;
@@ -364,8 +680,8 @@ pub fn find<M: Model>(db: &mut dyn Database, q: &Query) -> Result<Vec<M>, DbErro
         sql.add(" LIMIT ");
         sql.param(&Value.Int(q.max));
     }
-    if sql.bad_name.len() > 0 {
-        return Result.Err(fail(db, DbError.BadQuery, sql.bad_name.as_str(), ""));
+    if sql.refused.len() > 0 {
+        return Result.Err(fail(db, DbError.BadQuery, sql.refused.as_str(), ""));
     }
     let rows: Vec<Vec<Value>> = match db.query(sql.out.as_str(), &sql.params) {
         Result.Ok(r) => r,
@@ -373,7 +689,7 @@ pub fn find<M: Model>(db: &mut dyn Database, q: &Query) -> Result<Vec<M>, DbErro
     };
     let mut out: Vec<M> = Vec.new();
     for row in rows {
-        let mut f: Fields = fields_new(LOAD, row);
+        let mut f: Fields = fields_new(false, true, row);
         let m: M = kind.map(&mut f);
         if f.bad.len() > 0 {
             return Result.Err(fail(db, DbError.Mismatch, "the value does not fit the model in column ", f.bad.as_str()));
@@ -386,7 +702,7 @@ pub fn find<M: Model>(db: &mut dyn Database, q: &Query) -> Result<Vec<M>, DbErro
 // Sets the columns of `changes`, a model or a DTO with only the columns to change, in the rows
 // of q. Returns how many rows matched, also when they already had those values.
 pub fn update<M: Model>(db: &mut dyn Database, changes: &M, q: &Query) -> Result<i64, DbError> {
-    let mut f: Fields = fields_new(SAVE, Vec.new());
+    let mut f: Fields = fields_new(true, false, Vec.new());
     let _copy: M = changes.map(&mut f);
     let mut sql: Sql = sql_new(db);
     sql.add("UPDATE ");
@@ -457,6 +773,11 @@ pub fn text(s: &str) -> String {
 pub fn copy_value(v: &Value) -> Value {
     match v {
         Value.Null => Value.Null,
+        Value.Bool(b) => Value.Bool(b),
+        Value.Decimal(units, scale) => Value.Decimal(units, scale),
+        Value.Bytes(b) => Value.Bytes(copy_bytes(&b)),
+        Value.Date(days) => Value.Date(days),
+        Value.Timestamp(micros) => Value.Timestamp(micros),
         Value.Int(i) => Value.Int(i),
         Value.Float(x) => Value.Float(x),
         Value.Text(s) => Value.Text(text(s.as_str())),
@@ -486,6 +807,63 @@ pub fn addr_of(p: *const u8) -> u64 {
 pub fn str_ptr(s: &str) -> *const u8 {
     if s.len() == 0 { return @unsafe { "\0" as *const u8 }; }
     @unsafe { s as *const u8 }
+}
+
+fn copy_bytes(b: &Vec<u8>) -> Vec<u8> {
+    let mut o: Vec<u8> = Vec.new();
+    let mut i: usize = 0;
+    while i < b.len() { o.push(b[i]); i = i + 1; }
+    o
+}
+
+pub fn read_bytes(p: *const u8, n: usize) -> Vec<u8> {
+    let mut o: Vec<u8> = Vec.new();
+    let from: u64 = addr_of(p);
+    let mut i: usize = 0;
+    while i < n { o.push(ptr_read_u8(from + i as u64)); i = i + 1; }
+    o
+}
+
+// Blood gives no pointer to what a &Vec holds, so the drivers copy it to C memory.
+pub fn write_bytes(to: u64, b: &Vec<u8>) {
+    let mut i: usize = 0;
+    while i < b.len() { ptr_write_u8(to + i as u64, b[i]); i = i + 1; }
+}
+// How much room write_bytes needs for a value.
+pub fn bytes_len(v: &Value) -> u64 {
+    match v { Value.Bytes(b) => b.len() as u64, _ => 0 }
+}
+pub fn write_str(to: u64, s: &str) {
+    let b: &[u8] = s.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() { ptr_write_u8(to + i as u64, b[i]); i = i + 1; }
+}
+
+// A Decimal, Date or Timestamp as text, for a database or client that takes it that way.
+// At most 26 bytes if the value fits.
+pub fn value_text(v: &Value) -> String {
+    match v {
+        Value.Decimal(units, scale) => { let d: Decimal = Decimal { units: units, scale: scale }; d.to_text() }
+        Value.Date(days) => { let d: Date = Date { days: days }; d.to_text() }
+        Value.Timestamp(micros) => { let t: Timestamp = Timestamp { micros: micros }; t.to_text() }
+        _ => String.new(),
+    }
+}
+
+// Whether the value can be sent: the fields of a Date, Timestamp or Decimal can hold more than
+// the databases accept.
+pub fn fits(v: &Value) -> bool {
+    match v {
+        // The lowest i64 has no positive counterpart, and could not be read back.
+        Value.Decimal(units, scale) => scale >= 0 && scale <= 18 && units >= -9223372036854775807,
+        Value.Date(days) => days as i64 >= FIRST_DAY && days as i64 <= LAST_DAY,
+        Value.Timestamp(micros) => day_of(micros) >= FIRST_DAY && day_of(micros) <= LAST_DAY,
+        _ => true,
+    }
+}
+pub fn all_fit(params: &Vec<Value>) -> bool {
+    for v in params { if !fits(v) { return false; } }
+    true
 }
 
 pub fn c_text(s: &str) -> String {

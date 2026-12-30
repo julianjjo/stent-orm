@@ -3,7 +3,8 @@
 // fail if the installed header disagrees.
 
 mod stent;
-use stent.{Step, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release};
+use stent.{Step, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release,
+    parse_decimal, parse_date, parse_timestamp, value_text, all_fit, write_str, write_bytes, read_bytes, bytes_len};
 
 bridge "C" My {
     fn mysql_init(db: *mut u8) -> *mut u8;
@@ -41,6 +42,10 @@ const CLIENT_FOUND_ROWS: u64 = 2;
 const TYPE_DOUBLE: i32 = 5;
 const TYPE_NULL: i32 = 6;
 const TYPE_LONGLONG: i32 = 8;
+const TYPE_DATE: i32 = 10;
+const TYPE_DATETIME: i32 = 12;
+const TYPE_NEWDECIMAL: i32 = 246;
+const TYPE_BLOB: i32 = 252;
 const TYPE_STRING: i32 = 254;
 const BINARY_CHARSET: i32 = 63;
 
@@ -55,9 +60,13 @@ const BIND_BUFFER_TYPE: u64 = 96;
 const FIELD_CHARSET: u64 = 108;
 const FIELD_TYPE: u64 = 112;
 
-// After the n MYSQL_BINDs comes one cell per bind: 8-byte value, 8-byte length,
-// is_null byte, error byte, padding.
-const CELL_SIZE: u64 = 24;
+// After the n MYSQL_BINDs comes one cell per bind. For a parameter it is the value, unless it is
+// text or bytes. For a result: 8-byte value, 8-byte length, is_null byte, error byte, two bytes
+// of padding, and the 4-byte type of the column.
+const CELL_SIZE: u64 = 32;
+const CELL_IS_NULL: u64 = 16;
+const CELL_ERROR: u64 = 17;
+const CELL_TYPE: u64 = 20;
 
 pub struct Mysql {
     db: *mut u8,
@@ -70,7 +79,8 @@ pub fn new() -> Mysql { Mysql { db: as_ptr(0), error: String.new(), open: false,
 
 struct Binds { addr: u64, n: u64 }
 
-fn binds_new(n: u64) -> Binds { Binds { addr: alloc(n * (BIND_SIZE + CELL_SIZE)), n: n } }
+// extra is the room for the bytes of every Value.Bytes, at the end.
+fn binds_new(n: u64, extra: u64) -> Binds { Binds { addr: alloc(n * (BIND_SIZE + CELL_SIZE) + extra), n: n } }
 fn bind_at(b: &Binds, i: u64) -> u64 { b.addr + i * BIND_SIZE }
 fn cell_at(b: &Binds, i: u64) -> u64 { b.addr + b.n * BIND_SIZE + i * CELL_SIZE }
 
@@ -81,25 +91,42 @@ fn set_bind(b: &Binds, i: u64, kind: i32, buffer: u64, len: u64) {
     ptr_write_u64(bind + BIND_BUFFER_LENGTH, len);
 }
 
-// Text is not copied: v must outlive the execute.
-fn bind_value(b: &Binds, i: u64, v: &Value) {
+// Text is not copied: v must outlive the execute. Bytes are copied to free.
+fn bind_value(b: &Binds, i: u64, v: &Value, free: u64) {
     let cell: u64 = cell_at(b, i);
     match v {
         Value.Null => set_bind(b, i, TYPE_NULL, 0, 0),
+        Value.Bool(on) => { ptr_write_i64(cell, if on { 1 } else { 0 }); set_bind(b, i, TYPE_LONGLONG, cell, 8); }
+        Value.Bytes(bytes) => {
+            write_bytes(free, &bytes);
+            set_bind(b, i, TYPE_BLOB, free, bytes.len() as u64);
+        }
+        // Not as text, which MySQL compares with a number as floating point in some cases.
+        Value.Decimal(_, _) => bind_text(b, i, TYPE_NEWDECIMAL, v),
         Value.Int(n) => { ptr_write_i64(cell, n); set_bind(b, i, TYPE_LONGLONG, cell, 8); }
         Value.Float(x) => { ptr_write_f64(cell, x); set_bind(b, i, TYPE_DOUBLE, cell, 8); }
         Value.Text(s) => set_bind(b, i, TYPE_STRING, addr_of(str_ptr(s.as_str())), s.len() as u64),
+        // MySQL converts it to the type of the column, and only once per statement.
+        _ => bind_text(b, i, TYPE_STRING, v),
     }
 }
 
-// Result column. Text gets no buffer: fetch reports its length and read_text asks for it.
+fn bind_text(b: &Binds, i: u64, kind: i32, v: &Value) {
+    let s: String = value_text(v);
+    write_str(cell_at(b, i), s.as_str());
+    set_bind(b, i, kind, cell_at(b, i), s.len() as u64);
+}
+
+// Result column. Numbers go to the cell. The rest is asked for as text and gets no buffer: fetch
+// reports its length and read_long asks for it.
 fn bind_column(b: &Binds, i: u64, kind: i32) {
     let cell: u64 = cell_at(b, i);
-    let size: u64 = if kind == TYPE_STRING { 0 } else { 8 };
-    set_bind(b, i, kind, cell, size);
+    let number: bool = kind == TYPE_LONGLONG || kind == TYPE_DOUBLE;
+    set_bind(b, i, if number { kind } else { TYPE_STRING }, cell, if number { 8 } else { 0 });
     ptr_write_u64(bind_at(b, i) + BIND_LENGTH, cell + 8);
-    ptr_write_u64(bind_at(b, i) + BIND_IS_NULL, cell + 16);
-    ptr_write_u64(bind_at(b, i) + BIND_ERROR, cell + 17);
+    ptr_write_u64(bind_at(b, i) + BIND_IS_NULL, cell + CELL_IS_NULL);
+    ptr_write_u64(bind_at(b, i) + BIND_ERROR, cell + CELL_ERROR);
+    ptr_write_i32(cell + CELL_TYPE, kind);
 }
 
 // The type to read a column as, or 0 if it is not supported.
@@ -107,8 +134,10 @@ fn read_as(column: i32, charset: i32) -> i32 {
     // TINY, SHORT, LONG, LONGLONG, INT24, YEAR
     if column == 1 || column == 2 || column == 3 || column == 8 || column == 9 || column == 13 { return TYPE_LONGLONG; }
     if column == 4 || column == 5 { return TYPE_DOUBLE; } // FLOAT, DOUBLE
+    if column == 7 { return TYPE_DATETIME; } // TIMESTAMP
+    if column == TYPE_NEWDECIMAL || column == TYPE_DATE || column == TYPE_DATETIME { return column; }
     // BLOB (also TEXT), VAR_STRING, STRING
-    if (column >= 252 && column <= 254) && charset != BINARY_CHARSET { return TYPE_STRING; }
+    if column >= 252 && column <= 254 { return if charset == BINARY_CHARSET { TYPE_BLOB } else { TYPE_STRING }; }
     0
 }
 
@@ -138,7 +167,10 @@ impl Mysql {
         let ok: *mut u8 = My.mysql_real_connect(self.db, str_ptr(h.as_str()), str_ptr(u.as_str()),
             str_ptr(p.as_str()), str_ptr(d.as_str()), port as u32, @unsafe { 0 as *const u8 }, CLIENT_FOUND_ROWS);
         if !is_zero(ok) {
-            if My.mysql_set_character_set(self.db, str_ptr(utf8.as_str())) == 0 { return Result.Ok(0); }
+            if My.mysql_set_character_set(self.db, str_ptr(utf8.as_str())) == 0 {
+                // TIMESTAMP columns and NOW() are in the time zone of the session.
+                match self.plain("SET time_zone = '+00:00'") { Result.Ok(_) => { return Result.Ok(0); } Result.Err(_) => {} }
+            }
         }
         self.error = c_str(My.mysql_error(self.db));
         let e: DbError = common_error(My.mysql_errno(self.db) as i32);
@@ -186,6 +218,7 @@ impl Mysql {
     fn start(&mut self, sql: &str, params: &Vec<Value>) -> Result<*mut u8, DbError> {
         if is_zero(self.db) { return Result.Err(self.refuse(DbError.Connection, "not connected")); }
         if self.lost { return Result.Err(self.refuse(DbError.Conflict, "a deadlock rolled back the transaction")); }
+        if !all_fit(params) { return Result.Err(self.refuse(DbError.BadQuery, "a date or decimal is out of range")); }
         let st: *mut u8 = My.mysql_stmt_init(self.db);
         if is_zero(st) { return Result.Err(self.refuse(DbError.Other, "out of memory")); }
         if My.mysql_stmt_prepare(st, str_ptr(sql), sql.len() as u64) != 0 {
@@ -196,14 +229,18 @@ impl Mysql {
             My.mysql_stmt_close(st);
             return Result.Err(self.refuse(DbError.Other, "wrong number of parameters"));
         }
-        let b: Binds = binds_new(params.len() as u64);
+        let mut extra: u64 = 0;
+        for v in params { extra = extra + bytes_len(v); }
+        let b: Binds = binds_new(params.len() as u64, extra);
         if b.addr == 0 {
             My.mysql_stmt_close(st);
             return Result.Err(self.refuse(DbError.Other, "out of memory"));
         }
         let mut i: u64 = 0;
+        let mut free: u64 = cell_at(&b, b.n);
         for v in params {
-            bind_value(&b, i, v);
+            bind_value(&b, i, v, free);
+            free = free + bytes_len(v);
             i = i + 1;
         }
         let mut rc: i32 = 0;
@@ -224,18 +261,26 @@ impl Mysql {
             let mut i: u64 = 0;
             while i < b.n {
                 let cell: u64 = cell_at(b, i);
-                let kind: i32 = ptr_read_i32(bind_at(b, i) + BIND_BUFFER_TYPE);
-                if ptr_read_u8(cell + 16) != 0 { row.push(Value.Null); }
-                else if kind == TYPE_STRING {
-                    let mut s: String = String.new();
-                    if !read_text(st, i, ptr_read_u64(cell + 8), &mut s) {
+                let kind: i32 = ptr_read_i32(cell + CELL_TYPE);
+                if ptr_read_u8(cell + CELL_IS_NULL) != 0 { row.push(Value.Null); }
+                else if kind != TYPE_LONGLONG && kind != TYPE_DOUBLE {
+                    let mut v: Value = Value.Null;
+                    if !read_long(st, i, ptr_read_u64(cell + 8), kind, &mut v) {
                         My.mysql_stmt_close(st);
-                        return Result.Err(self.refuse(DbError.Other, "could not read a text column"));
+                        return Result.Err(self.refuse(DbError.Other, "could not read a text or binary column"));
                     }
-                    row.push(Value.Text(s));
+                    // Such as 0000-00-00, or a decimal with more digits than a Decimal can have.
+                    match &v {
+                        Value.Null => {
+                            My.mysql_stmt_close(st);
+                            return Result.Err(self.refuse(DbError.Mismatch, "a date or decimal is out of range"));
+                        }
+                        _ => {}
+                    }
+                    row.push(v);
                 }
                 // Text is always "truncated" here; a number that does not fit is a real loss.
-                else if ptr_read_u8(cell + 17) != 0 {
+                else if ptr_read_u8(cell + CELL_ERROR) != 0 {
                     My.mysql_stmt_close(st);
                     return Result.Err(self.refuse(DbError.Mismatch, "a number does not fit in 64 bits"));
                 }
@@ -251,21 +296,36 @@ impl Mysql {
     }
 }
 
-// Copies text column i of the current row, of n bytes, to s.
-fn read_text(st: *mut u8, i: u64, n: u64, s: &mut String) -> bool {
-    if n == 0 { return true; }
+// Reads column i of the current row, of n bytes, to v. False if the client could not, and
+// Value.Null if the bytes are not a value of that kind.
+fn read_long(st: *mut u8, i: u64, n: u64, kind: i32, v: &mut Value) -> bool {
     let buf: u64 = alloc(n);
-    let one: Binds = binds_new(1);
+    let one: Binds = binds_new(1, 0);
     let mut ok: bool = false;
     if buf != 0 && one.addr != 0 {
         set_bind(&one, 0, TYPE_STRING, buf, n);
-        ok = My.mysql_stmt_fetch_column(st, as_ptr(one.addr), i as u32, 0) == 0;
+        ok = n == 0 || My.mysql_stmt_fetch_column(st, as_ptr(one.addr), i as u32, 0) == 0;
         let p: *mut u8 = as_ptr(buf);
-        if ok { *s = copy_str(@unsafe { p as *const u8 }, n as usize); }
+        if ok { *v = from_bytes(@unsafe { p as *const u8 }, n as usize, kind); }
     }
     release(one.addr);
     release(buf);
     ok
+}
+
+fn from_bytes(p: *const u8, n: usize, kind: i32) -> Value {
+    if kind == TYPE_BLOB { return Value.Bytes(read_bytes(p, n)); }
+    let s: String = copy_str(p, n);
+    if kind == TYPE_NEWDECIMAL {
+        return match parse_decimal(s.as_str()) { Option.Some(d) => Value.Decimal(d.units, d.scale), Option.None => Value.Null };
+    }
+    if kind == TYPE_DATE {
+        return match parse_date(s.as_str()) { Option.Some(d) => Value.Date(d.days), Option.None => Value.Null };
+    }
+    if kind == TYPE_DATETIME {
+        return match parse_timestamp(s.as_str()) { Option.Some(t) => Value.Timestamp(t.micros), Option.None => Value.Null };
+    }
+    Value.Text(s)
 }
 
 // Binds the result columns of st to b by their type. False if one is not supported.
@@ -331,7 +391,7 @@ impl Database for Mysql {
             Result.Ok(s) => s,
             Result.Err(e) => { return Result.Err(e); }
         };
-        let b: Binds = binds_new(My.mysql_stmt_field_count(st) as u64);
+        let b: Binds = binds_new(My.mysql_stmt_field_count(st) as u64, 0);
         if b.addr == 0 {
             My.mysql_stmt_close(st);
             return Result.Err(self.refuse(DbError.Other, "out of memory"));

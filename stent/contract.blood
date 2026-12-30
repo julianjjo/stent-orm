@@ -2,7 +2,7 @@
 // cannot drift apart. A new driver should pass it too.
 
 mod stent;
-use stent.{Step, Database, DbError, Value, Model, Fields, Query, text, col, opt, all, eq, ne, lt, le, gt, ge, is_null, not_null};
+use stent.{Step, Date, Timestamp, Decimal, date, parse_timestamp, parse_decimal, Database, DbError, Value, Model, Fields, Query, text, col, opt, all, eq, ne, lt, le, gt, ge, is_null, not_null};
 
 struct Item { id: i64, name: String, score: f64, note: Option<String>, order: Option<i32> }
 impl Model for Item {
@@ -54,6 +54,40 @@ struct EvilTable { id: i64 }
 impl Model for EvilTable {
     fn table(&self) -> &str { "items\"; DROP TABLE items; --" }
     fn map(&self, f: &mut Fields) -> EvilTable { EvilTable { id: col(f, "id", &self.id) } }
+}
+
+// Each of the types that not every database has, required and optional.
+struct Kind {
+    id: i64, on: bool, price: Decimal, born: Date, seen: Timestamp, data: Vec<u8>,
+    on2: Option<bool>, price2: Option<Decimal>, born2: Option<Date>, seen2: Option<Timestamp>, data2: Option<Vec<u8>>,
+}
+impl Model for Kind {
+    fn table(&self) -> &str { "kinds" }
+    fn map(&self, f: &mut Fields) -> Kind {
+        Kind {
+            id: col(f, "id", &self.id),
+            on: col(f, "on", &self.on),
+            price: col(f, "price", &self.price),
+            born: col(f, "born", &self.born),
+            seen: col(f, "seen", &self.seen),
+            data: col(f, "data", &self.data),
+            on2: opt(f, "on2", &self.on2),
+            price2: opt(f, "price2", &self.price2),
+            born2: opt(f, "born2", &self.born2),
+            seen2: opt(f, "seen2", &self.seen2),
+            data2: opt(f, "data2", &self.data2),
+        }
+    }
+}
+struct Seen { seen: Timestamp }
+impl Model for Seen {
+    fn table(&self) -> &str { "kinds" }
+    fn map(&self, f: &mut Fields) -> Seen { Seen { seen: col(f, "seen", &self.seen) } }
+}
+struct KindId { id: i64 }
+impl Model for KindId {
+    fn table(&self) -> &str { "kinds" }
+    fn map(&self, f: &mut Fields) -> KindId { KindId { id: col(f, "id", &self.id) } }
 }
 
 pub fn error_name(e: DbError) -> &str {
@@ -143,6 +177,7 @@ pub fn run(db: &mut dyn Database) {
     println_str("names"); names(db);
     println_str("mismatches"); mismatches(db);
     println_str("transactions"); transactions(db);
+    println_str("kinds"); kinds(db);
 }
 
 fn table(db: &mut dyn Database) {
@@ -356,4 +391,139 @@ fn transactions(db: &mut dyn Database) {
     count(db, r7);
     let r8: Result<i64, DbError> = db.transaction(Step.Rollback);
     count(db, r8);
+}
+
+fn dec(s: &str) -> Decimal { match parse_decimal(s) { Option.Some(d) => d, Option.None => panic("not a decimal") } }
+fn at(s: &str) -> Timestamp { match parse_timestamp(s) { Option.Some(t) => t, Option.None => panic("not a timestamp") } }
+fn on_day(y: i32, m: i32, d: i32) -> Date { match date(y, m, d) { Option.Some(r) => r, Option.None => panic("not a date") } }
+
+fn bytes(n: i32) -> Vec<u8> {
+    let mut b: Vec<u8> = Vec.new();
+    let mut i: i32 = 0;
+    while i < n { b.push((i % 256) as u8); i = i + 1; }
+    b
+}
+
+fn kind(id: i64, on: bool, price: &str, born: Date, seen: &str, data: Vec<u8>) -> Kind {
+    Kind {
+        id: id, on: on, price: dec(price), born: born, seen: at(seen), data: data,
+        on2: Option.None, price2: Option.None, born2: Option.None, seen2: Option.None, data2: Option.None,
+    }
+}
+
+fn add_kind(db: &mut dyn Database, k: &Kind) {
+    let r: Result<i64, DbError> = stent.insert(db, k);
+    assert_eq_i64(count(db, r), 1);
+}
+
+fn kinds_of(db: &mut dyn Database, q: &Query) -> Vec<Kind> {
+    let r: Result<Vec<Kind>, DbError> = stent.find(db, q);
+    match r {
+        Result.Ok(v) => v,
+        Result.Err(e) => { println_str(error_name(e)); println_str(db.message().as_str()); panic("find failed") }
+    }
+}
+
+fn expect_kinds(db: &mut dyn Database, q: &Query, want: &str) {
+    let r: Result<Vec<KindId>, DbError> = stent.find(db, q);
+    let mut got: String = String.new();
+    match r {
+        Result.Ok(v) => { for k in &v { got.push_str(i64_to_string(k.id)); got.push(' '); } }
+        Result.Err(e) => { println_str(error_name(e)); println_str(db.message().as_str()); panic("find failed") }
+    }
+    assert_eq_str(got.as_str(), want);
+}
+
+fn expect_kind(k: &Kind, on: bool, price: &str, born: &str, seen: &str, len: usize) {
+    assert(k.on == on);
+    assert_eq_str(k.price.to_text().as_str(), price);
+    assert_eq_str(k.born.to_text().as_str(), born);
+    assert_eq_str(k.seen.to_text().as_str(), seen);
+    assert_eq_usize(k.data.len(), len);
+    let mut i: usize = 0;
+    while i < len { assert_eq_int(k.data[i] as i32, (i % 256) as i32); i = i + 1; }
+}
+
+fn kinds(db: &mut dyn Database) {
+    sql(db, "DROP TABLE IF EXISTS kinds");
+    sql(db, match db.dialect() {
+        // DECIMAL would make SQLite turn it into a floating point number.
+        stent.Dialect.Sqlite => "CREATE TEMPORARY TABLE kinds(id INTEGER, `on` BOOLEAN, price TEXT, born DATE, seen DATETIME DEFAULT CURRENT_TIMESTAMP, data BLOB, on2 BOOLEAN, price2 TEXT, born2 DATE, seen2 DATETIME, data2 BLOB)",
+        stent.Dialect.Mysql => "CREATE TEMPORARY TABLE kinds(id BIGINT, `on` BOOLEAN, price DECIMAL(40, 18), born DATE, seen TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP(6), data BLOB, on2 BOOLEAN, price2 DECIMAL(20, 4), born2 DATE, seen2 DATETIME(6), data2 VARBINARY(20))",
+        stent.Dialect.Postgres => "CREATE TEMPORARY TABLE kinds(id BIGINT, \"on\" BOOLEAN, price NUMERIC, born DATE, seen TIMESTAMP DEFAULT now(), data BYTEA, on2 BOOLEAN, price2 NUMERIC(20, 4), born2 DATE, seen2 TIMESTAMPTZ, data2 BYTEA)",
+    });
+    add_kind(db, &kind(1, false, "-0.000000000000000001", on_day(1970, 1, 1), "1970-01-01 00:00:01", bytes(0)));
+    // Two values with bytes in the same row, which must not be mixed up.
+    let mut nines: Vec<u8> = Vec.new();
+    nines.push(9u8); nines.push(9u8);
+    let mut second: Kind = kind(2, true, "9223372036854775807", on_day(2024, 2, 29), "2024-02-29 23:59:59.999999", bytes(1000));
+    second.data2 = Option.Some(nines);
+    add_kind(db, &second);
+    let mut full: Kind = kind(3, true, "10.50", on_day(1000, 1, 1), "2026-12-30 14:05:00.5", bytes(3));
+    full.on2 = Option.Some(false);
+    full.price2 = Option.Some(dec("-9999.0001"));
+    full.born2 = Option.Some(on_day(9999, 12, 31));
+    full.seen2 = Option.Some(at("1000-01-01 00:00:00.000001"));
+    full.data2 = Option.Some(bytes(0));
+    add_kind(db, &full);
+
+    let mut q: Query = all();
+    q.order_by("id");
+    let v: Vec<Kind> = kinds_of(db, &q);
+    expect_kind(&v[0], false, "-0.000000000000000001", "1970-01-01", "1970-01-01 00:00:01", 0);
+    expect_kind(&v[1], true, "9223372036854775807", "2024-02-29", "2024-02-29 23:59:59.999999", 1000);
+    expect_kind(&v[2], true, "10.5", "1000-01-01", "2026-12-30 14:05:00.500000", 3);
+    match v[0].on2 { Option.None => {} _ => panic("NULL came back as a boolean") }
+    match &v[0].price2 { Option.None => {} _ => panic("NULL came back as a decimal") }
+    match &v[0].born2 { Option.None => {} _ => panic("NULL came back as a date") }
+    match &v[0].seen2 { Option.None => {} _ => panic("NULL came back as a timestamp") }
+    match &v[0].data2 { Option.None => {} _ => panic("NULL came back as bytes") }
+    match &v[1].data2 { Option.Some(b) => assert(b.len() == 2 && b[0] == 9u8 && b[1] == 9u8), _ => panic("bytes came back as NULL") }
+    match v[2].on2 { Option.Some(b) => assert(!b), _ => panic("boolean came back as NULL") }
+    match &v[2].price2 { Option.Some(d) => assert_eq_str(d.to_text().as_str(), "-9999.0001"), _ => panic("decimal came back as NULL") }
+    match &v[2].born2 { Option.Some(d) => assert_eq_str(d.to_text().as_str(), "9999-12-31"), _ => panic("date came back as NULL") }
+    match &v[2].seen2 { Option.Some(t) => assert_eq_str(t.to_text().as_str(), "1000-01-01 00:00:00.000001"), _ => panic("timestamp came back as NULL") }
+    match &v[2].data2 { Option.Some(b) => assert_eq_usize(b.len(), 0), _ => panic("empty bytes came back as NULL") }
+
+    let mut a: Query = all(); a.filter(eq("on", &true)).order_by("id"); expect_kinds(db, &a, "2 3 ");
+    let mut b: Query = all(); b.filter(eq("price", &dec("10.500"))); expect_kinds(db, &b, "3 ");
+    // 9223372036854775807 and 9223372036854775806 are the same floating point number.
+    let mut c: Query = all(); c.filter(eq("price", &dec("9223372036854775806"))); expect_kinds(db, &c, "");
+    let mut d: Query = all(); d.filter(ge("born", &on_day(1970, 1, 1))).order_by("born"); expect_kinds(db, &d, "1 2 ");
+    let mut e: Query = all(); e.filter(gt("seen", &at("2024-02-29 23:59:59.999998"))).order_by_desc("seen"); expect_kinds(db, &e, "3 2 ");
+    let mut f: Query = all(); f.filter(eq("seen", &at("2026-12-30T14:05:00.500000Z"))); expect_kinds(db, &f, "3 ");
+    let mut f2: Query = all(); f2.filter(eq("seen2", &at("1000-01-01 00:00:00.000001"))); expect_kinds(db, &f2, "3 ");
+    let mut g: Query = all(); g.filter(eq("data", &bytes(3))); expect_kinds(db, &g, "3 ");
+    // Decimals are compared as numbers, or not at all.
+    let mut h: Query = all();
+    h.filter(gt("price", &dec("9")));
+    match db.dialect() {
+        stent.Dialect.Sqlite => {
+            let r: Result<Vec<KindId>, DbError> = stent.find(db, &h);
+            expect_error(db, found(r), "bad query");
+        }
+        _ => { h.order_by("price"); expect_kinds(db, &h, "3 2 "); }
+    }
+
+    // What the database fills in by itself is also UTC.
+    let three: KindId = KindId { id: 4 };
+    let r1: Result<i64, DbError> = stent.insert(db, &three);
+    count(db, r1);
+    let mut last: Query = all();
+    last.filter(eq("id", &4));
+    let r2: Result<Vec<Seen>, DbError> = stent.find(db, &last);
+    match r2 {
+        Result.Ok(s) => { let off: i64 = stent.now().micros - s[0].seen.micros; assert(off < 60000000 && off > -60000000); }
+        Result.Err(_) => panic("default time"),
+    }
+
+    // Out of range: an error, and nothing is saved.
+    let year_10000: Date = Date { days: 2932897 };
+    let r3: Result<i64, DbError> = stent.insert(db, &kind(5, true, "1", year_10000, "2024-01-01 00:00:00", bytes(1)));
+    expect_error(db, r3, "bad query");
+    let mut scale: Kind = kind(5, true, "1", on_day(2024, 1, 1), "2024-01-01 00:00:00", bytes(1));
+    scale.price = Decimal { units: 1, scale: 19 };
+    let r4: Result<i64, DbError> = stent.insert(db, &scale);
+    expect_error(db, r4, "bad query");
+    let mut none: Query = all(); none.filter(eq("id", &5)); expect_kinds(db, &none, "");
 }

@@ -1,8 +1,9 @@
 // PostgreSQL, through direct FFI calls to libpq. Values travel beside the SQL in PostgreSQL's
-// binary format, so numbers are never printed and parsed back. Its numbers are big-endian.
+// binary format, so that nothing is lost by printing and parsing it. Its numbers are big-endian.
 
 mod stent;
-use stent.{Step, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release};
+use stent.{Step, Value, DbError, Dialect, Database, text, c_text, c_str, copy_str, str_ptr, as_ptr, addr_of, alloc, release,
+    parse_decimal, value_text, fits, all_fit, write_str, write_bytes, read_bytes, bytes_len};
 
 bridge "C" Pq {
     fn PQconnectdb(conninfo: *const u8) -> *mut u8;
@@ -29,10 +30,13 @@ const PGRES_COMMAND_OK: i32 = 1;
 const PGRES_TUPLES_OK: i32 = 2;
 const DIAG_SQLSTATE: i32 = 67; // 'C'
 const DIAG_MESSAGE: i32 = 77; // 'M'
+const TEXT: i32 = 0;
 const BINARY: i32 = 1;
 
 // Type OIDs, fixed by PostgreSQL. 0 lets the server infer the type.
 const OID_INFER: i32 = 0;
+const OID_BOOL: i32 = 16;
+const OID_BYTEA: i32 = 17;
 const OID_INT8: i32 = 20;
 const OID_INT2: i32 = 21;
 const OID_INT4: i32 = 23;
@@ -40,6 +44,14 @@ const OID_TEXT: i32 = 25;
 const OID_FLOAT8: i32 = 701;
 const OID_BPCHAR: i32 = 1042;
 const OID_VARCHAR: i32 = 1043;
+const OID_DATE: i32 = 1082;
+const OID_TIMESTAMP: i32 = 1114;
+const OID_TIMESTAMPTZ: i32 = 1184;
+const OID_NUMERIC: i32 = 1700;
+
+// PostgreSQL counts from 2000-01-01, and a Date and a Timestamp from 1970-01-01.
+const EPOCH_DAYS: i64 = 10957;
+const EPOCH_MICROS: i64 = 946684800000000;
 
 pub struct Postgres {
     db: *mut u8,
@@ -48,18 +60,19 @@ pub struct Postgres {
 
 pub fn new() -> Postgres { Postgres { db: as_ptr(0), error: String.new() } }
 
-// One block of n parameters: value pointers (8 bytes each), cells holding the numbers (8),
-// then types, lengths and formats (4 each).
+// One block of n parameters: value pointers (8 bytes each), cells holding the values that are not
+// text or bytes (24), then types, lengths and formats (4 each), and last the bytes of every
+// Value.Bytes, which is the extra.
 struct Params { addr: u64, n: u64 }
 
-fn params_new(n: u64) -> Params { Params { addr: alloc(n * 28), n: n } }
-fn cell_at(p: &Params, i: u64) -> u64 { p.addr + p.n * 8 + i * 8 }
+fn params_new(n: u64, extra: u64) -> Params { Params { addr: alloc(n * 44 + extra), n: n } }
+fn cell_at(p: &Params, i: u64) -> u64 { p.addr + p.n * 8 + i * 24 }
 
 fn set_param(p: &Params, i: u64, oid: i32, value: u64, len: i32) {
     ptr_write_u64(p.addr + i * 8, value);
-    ptr_write_i32(p.addr + p.n * 16 + i * 4, oid);
-    ptr_write_i32(p.addr + p.n * 20 + i * 4, len);
-    ptr_write_i32(p.addr + p.n * 24 + i * 4, BINARY);
+    ptr_write_i32(p.addr + p.n * 32 + i * 4, oid);
+    ptr_write_i32(p.addr + p.n * 36 + i * 4, len);
+    ptr_write_i32(p.addr + p.n * 40 + i * 4, BINARY);
 }
 
 // Reverses 8 bytes in place: x86-64 is little-endian.
@@ -73,11 +86,26 @@ fn swap(at: u64) {
     }
 }
 
-// Text is not copied: v must outlive the execute.
-fn bind_value(p: &Params, i: u64, v: &Value) {
+// Text is not copied: v must outlive the execute. Bytes are copied to free.
+fn bind_value(p: &Params, i: u64, v: &Value, free: u64) {
     let cell: u64 = cell_at(p, i);
     match v {
         Value.Null => set_param(p, i, OID_INFER, 0, 0),
+        Value.Bool(b) => { ptr_write_u8(cell, if b { 1u8 } else { 0u8 }); set_param(p, i, OID_BOOL, cell, 1); }
+        // The last 4 of the 8 bytes, which are the lowest once they are swapped.
+        Value.Date(days) => { ptr_write_i64(cell, days as i64 - EPOCH_DAYS); swap(cell); set_param(p, i, OID_DATE, cell + 4, 4); }
+        Value.Timestamp(micros) => { ptr_write_i64(cell, micros - EPOCH_MICROS); swap(cell); set_param(p, i, OID_TIMESTAMPTZ, cell, 8); }
+        Value.Bytes(b) => {
+            write_bytes(free, &b);
+            set_param(p, i, OID_BYTEA, free, b.len() as i32);
+        }
+        // The only one sent as text, which for a decimal is just as exact.
+        Value.Decimal(_, _) => {
+            let s: String = value_text(v);
+            write_str(cell, s.as_str());
+            set_param(p, i, OID_NUMERIC, cell, 0);
+            ptr_write_i32(p.addr + p.n * 40 + i * 4, TEXT);
+        }
         Value.Int(n) => { ptr_write_i64(cell, n); swap(cell); set_param(p, i, OID_INT8, cell, 8); }
         Value.Float(x) => { ptr_write_f64(cell, x); swap(cell); set_param(p, i, OID_FLOAT8, cell, 8); }
         Value.Text(s) => set_param(p, i, OID_TEXT, addr_of(str_ptr(s.as_str())), s.len() as i32),
@@ -102,6 +130,44 @@ fn read_f64(at: u64) -> f64 {
     let p: *mut i64 = @unsafe { &mut copy as *mut i64 };
     let a: usize = @unsafe { p as usize };
     ptr_read_f64(a as u64)
+}
+
+// A numeric is ndigits, weight, sign and scale (2 bytes each) and then its digits, in base 10000
+// and also of 2 bytes. weight is the power of 10000 of the first one. Null if it is NaN, infinite
+// or has more digits than a Decimal can have.
+fn read_numeric(at: u64) -> Value {
+    let count: i64 = read_int(at, 2);
+    let weight: i64 = read_int(at + 2, 2);
+    let sign: i64 = read_int(at + 4, 2);
+    if sign != 0 && sign != 16384 { return Value.Null; }
+    let mut s: String = text(if sign == 0 { "" } else { "-" });
+    let mut w: i64 = if weight > 0 { weight } else { 0 };
+    let last: i64 = weight - count + 1;
+    while w >= 0 || w >= last {
+        if w == -1 { s.push('.'); }
+        let i: i64 = weight - w;
+        let digit: i64 = if i >= 0 && i < count { read_int(at + 8 + (i * 2) as u64, 2) } else { 0 };
+        let four: String = text(i64_to_string(10000 + digit));
+        let b: &[u8] = four.as_str().as_bytes();
+        let mut k: usize = 1;
+        while k < 5 { s.push(b[k] as char); k = k + 1; }
+        w = w - 1;
+    }
+    match parse_decimal(s.as_str()) { Option.Some(d) => Value.Decimal(d.units, d.scale), Option.None => Value.Null }
+}
+
+// Null for a value out of range, such as infinity.
+fn read_day(at: u64) -> Value {
+    let days: i64 = read_int(at, 4);
+    if days > 100000000 || days < -100000000 { return Value.Null; }
+    let v: Value = Value.Date((days + EPOCH_DAYS) as i32);
+    if fits(&v) { v } else { Value.Null }
+}
+fn read_time(at: u64) -> Value {
+    let micros: i64 = read_int(at, 8);
+    if micros > 1000000000000000000 || micros < -1000000000000000000 { return Value.Null; }
+    let v: Value = Value.Timestamp(micros + EPOCH_MICROS);
+    if fits(&v) { v } else { Value.Null }
 }
 
 fn is_zero(p: *mut u8) -> bool { addr_of(@unsafe { p as *const u8 }) == 0 }
@@ -148,7 +214,11 @@ impl Postgres {
         let mut info: String = text(conninfo);
         info.push_str(" client_encoding=UTF8\0");
         self.db = Pq.PQconnectdb(str_ptr(info.as_str()));
-        if Pq.PQstatus(self.db) == 0 { return Result.Ok(0); }
+        if Pq.PQstatus(self.db) == 0 {
+            // now() in a column without a time zone would be the local time of the server.
+            let none: Vec<Value> = Vec.new();
+            return self.execute("SET TIME ZONE 'UTC'", &none);
+        }
         self.error = c_str(Pq.PQerrorMessage(self.db));
         self.close();
         Result.Err(DbError.Connection)
@@ -167,17 +237,22 @@ impl Postgres {
     // Sends one statement and waits for the result. On Ok the caller clears it.
     fn start(&mut self, sql: &str, params: &Vec<Value>) -> Result<*mut u8, DbError> {
         if is_zero(self.db) { return Result.Err(self.refuse(DbError.Connection, "not connected")); }
-        let p: Params = params_new(params.len() as u64);
+        if !all_fit(params) { return Result.Err(self.refuse(DbError.BadQuery, "a date or decimal is out of range")); }
+        let mut extra: u64 = 0;
+        for v in params { extra = extra + bytes_len(v); }
+        let p: Params = params_new(params.len() as u64, extra);
         if p.addr == 0 { return Result.Err(self.refuse(DbError.Other, "out of memory")); }
         let mut i: u64 = 0;
+        let mut free: u64 = p.addr + p.n * 44;
         for v in params {
-            bind_value(&p, i, v);
+            bind_value(&p, i, v, free);
+            free = free + bytes_len(v);
             i = i + 1;
         }
         let sql_nul: String = c_text(sql);
         let res: *mut u8 = Pq.PQexecParams(self.db, str_ptr(sql_nul.as_str()), p.n as i32,
-            as_ptr(p.addr + p.n * 16), as_ptr(p.addr), as_ptr(p.addr + p.n * 20),
-            as_ptr(p.addr + p.n * 24), BINARY);
+            as_ptr(p.addr + p.n * 32), as_ptr(p.addr), as_ptr(p.addr + p.n * 36),
+            as_ptr(p.addr + p.n * 40), BINARY);
         release(p.addr);
         let status: i32 = Pq.PQresultStatus(res);
         if status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK { return Result.Ok(res); }
@@ -257,6 +332,19 @@ impl Database for Postgres {
                 else if oid == OID_INT8 || oid == OID_INT4 || oid == OID_INT2 { row.push(Value.Int(read_int(addr_of(p), n as u64))); }
                 else if oid == OID_FLOAT8 { row.push(Value.Float(read_f64(addr_of(p)))); }
                 else if oid == OID_TEXT || oid == OID_VARCHAR || oid == OID_BPCHAR { row.push(Value.Text(copy_str(p, n as usize))); }
+                else if oid == OID_BOOL { row.push(Value.Bool(ptr_read_u8(addr_of(p)) != 0)); }
+                else if oid == OID_BYTEA { row.push(Value.Bytes(read_bytes(p, n as usize))); }
+                else if oid == OID_NUMERIC || oid == OID_DATE || oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ {
+                    let v: Value = if oid == OID_NUMERIC { read_numeric(addr_of(p)) } else if oid == OID_DATE { read_day(addr_of(p)) } else { read_time(addr_of(p)) };
+                    match &v {
+                        Value.Null => {
+                            Pq.PQclear(res);
+                            return Result.Err(self.refuse(DbError.Mismatch, "a date or decimal is out of range"));
+                        }
+                        _ => {}
+                    }
+                    row.push(v);
+                }
                 else {
                     // The bytes would be read as another type and give a wrong value.
                     Pq.PQclear(res);

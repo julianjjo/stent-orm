@@ -15,8 +15,10 @@ trap 'code=$?; wait $unit_pid || code=1; cat "$units/out.txt"; exit $code' EXIT
 cd "$(work)"
 clang-18 -fsyntax-only -I/usr/include/mysql mysql_layout.c
 
+# --no-parallel: over some 200 functions the compiler generates code in parallel, and can then lose
+# the methods of a `dyn Database`.
 build() {
-    /opt/blood/blood build --no-cache "$1.blood" >"$1.log" 2>&1 || { cat "$1.log"; exit 1; }
+    /opt/blood/blood build --no-cache --no-parallel "$1.blood" >"$1.log" 2>&1 || { cat "$1.log"; exit 1; }
     # Blood reports type errors in imported modules as warnings and compiles them anyway.
     if grep -A5 '^warning\[' "$1.log"; then echo "FAILED: type errors in a module"; exit 1; fi
 }

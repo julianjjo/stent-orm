@@ -39,7 +39,8 @@ for suite in "$@"; do
         echo '    99'
         echo '}'
     } >"unit_$suite.blood"
-    /opt/blood/blood build --no-cache "unit_$suite.blood" >build.log 2>&1 || { cat build.log; exit 1; }
+    /opt/blood/blood build --no-cache --no-parallel "unit_$suite.blood" >build.log 2>&1 || { cat build.log; exit 1; }
+    # (--no-parallel: see stent/test.sh.)
     # Blood leaves some calls without a location, and clang then drops all of them: use line 0.
     awk '/^define/ { sp = match($0, /!dbg ![0-9]+/) ? substr($0, RSTART + 5, RLENGTH - 5) : "" }
         sp != "" && / call / && !/!dbg/ { $0 = $0 ", !dbg !DILocation(line: 0, scope: " sp ")" }

@@ -2,8 +2,7 @@
 
 Define your own models, and use them on SQLite, MySQL and PostgreSQL with the same code.
 
-It is early: there is no connection pool, migrations or relations yet, and a column
-can only be `i32`, `i64`, `f64` or `String`, or an `Option` of those.
+It is early: there is no connection pool, migrations or relations yet.
 
 ## Models
 
@@ -33,6 +32,41 @@ this: reading a field's value in it crashes, because there is no value yet when 
 
 A DTO is a model with fewer columns of the same table. `find` selects only those, and `update` sets
 only those.
+
+## Column types
+
+| Blood | SQLite | MySQL | PostgreSQL |
+|---|---|---|---|
+| `i32`, `i64` | `INTEGER` | any integer except unsigned 64-bit over 2^63 | `SMALLINT`, `INTEGER`, `BIGINT` |
+| `f64` | `REAL` | `FLOAT`, `DOUBLE` | `DOUBLE PRECISION` |
+| `bool` | `BOOLEAN` (0 or 1) | `BOOLEAN` (0 or 1) | `BOOLEAN` |
+| `String` | `TEXT` | `CHAR`, `VARCHAR`, `TEXT` | `CHAR`, `VARCHAR`, `TEXT` |
+| `Vec<u8>` | `BLOB` | `BINARY`, `VARBINARY`, `BLOB` | `BYTEA` |
+| `Date` | `DATE` (text) | `DATE` | `DATE` |
+| `Timestamp` | `DATETIME` (text) | `DATETIME(6)`, `TIMESTAMP(6)` | `TIMESTAMP`, `TIMESTAMPTZ` |
+| `Decimal` | **`TEXT`** | `DECIMAL` | `NUMERIC` |
+
+Any of them can be an `Option`, with `opt`. A column of another type is `DbError.Mismatch`.
+
+```blood
+let price: Decimal = Decimal { units: 1990, scale: 2 };  // 19.90
+let typed: Option<Decimal> = stent.parse_decimal("19.90");
+let cents: Option<i64> = price.units_at(2);              // to do sums; never rounds
+let born: Option<Date> = stent.date(2024, 2, 29);        // None if there is no such day
+let expires: Timestamp = Timestamp { micros: stent.now().micros + 300 * 1000000 };
+println_str(expires.to_text().as_str());                 // 2026-12-30 14:05:00.250000
+```
+
+- **`Timestamp` is always UTC**, with microseconds. The drivers set the connection to UTC, so that
+  `now()` and `CURRENT_TIMESTAMP` are too. In MySQL, `DATETIME` without `(6)` rounds to seconds.
+- **`Decimal` is exact**, with up to 18 digits. Blood has no decimal type, so it is an `i64` and
+  the number of decimals. A stored number with more digits is `Mismatch`. When writing, MySQL and
+  PostgreSQL round to the decimals of the column, as always.
+- **SQLite has no exact decimals.** Declare the column `TEXT`: in a `DECIMAL` one SQLite keeps
+  19.90 as floating point, and reading it is `Mismatch`. `eq` and `ne` work, `lt`, `le`, `gt` and
+  `ge` are `BadQuery`, and `order_by` sorts it as text, where 9 goes after 10. If you need
+  those, store the units in an `i64`.
+- Dates go from year 1 to 9999.
 
 ## Operations
 
@@ -82,7 +116,7 @@ Transactions do not nest. `CREATE TABLE` and the like commit the transaction in 
 bring it at the same time. The condition goes in the `update`:
 
 ```blood
-unused.filter(eq("id", &login.code_id)).filter(eq("used", &0));
+unused.filter(eq("id", &login.code_id)).filter(eq("used", &false)).filter(gt("expires_at", &stent.now()));
 match stent.update(db, &use_it, &unused) {
     Result.Ok(rows) => { if rows != 1 { return Result.Ok(false); } }
 ```
@@ -110,7 +144,8 @@ To store your own type in a column, implement `Column` for it.
 ## Using it
 
 Blood has no packages: copy `stent.blood` and the driver you need next to your program, and link
-the client library as [`prototype/Dockerfile`](../prototype/Dockerfile) does.
+the client library as [`prototype/Dockerfile`](../prototype/Dockerfile) does. Build with
+`blood build --no-parallel`: see below.
 
 ## Tests
 
@@ -134,5 +169,9 @@ Found with the compiler pinned in the Dockerfile:
   when called. That is why `col` and the comparisons are functions, where it is checked. `opt`
   cannot be: with a type that has no `Column`, it crashes the first time the model is used.
 - **`Result<(), E>`.** `Err` always comes back as the first variant, so operations return a number.
+- **Building a larger program in parallel.** Over some 200 functions, the compiler can lose the
+  methods of a `dyn Database`, and the build fails in `llc`. `--no-parallel` avoids it.
+- **Constants in generic functions.** Depending on the rest of the program, the compiler may not find
+  them (`E0801`), so the ORM has none there.
 - **Type errors in an imported module's functions** are only warnings. `test.sh` turns them into
   failures; do the same in your build.
