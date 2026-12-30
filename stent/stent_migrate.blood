@@ -1,0 +1,494 @@
+// Migrations: the changes to the tables of an application, in order. The database remembers which
+// ones it has, in the table stent_migrations, and run applies the rest. See README.md.
+
+mod stent;
+use stent.{Step, Value, Timestamp, Dialect, DbError, Database, Model, Fields, Query, col, opt, all, eq, text, view, pad, now, enter, leave, free_buffer, free_rows, free_table, set_text, message_of, c_alloc, release, as_ptr, addr_of};
+
+bridge "C" Nap { fn nanosleep(time: *mut u8, left: *mut u8) -> i32; }
+
+struct Statement { migration: usize, only: i32, sql: String }
+
+const EVERY: i32 = 0; // or the number of a dialect
+
+pub struct Migrations {
+    names: Vec<String>,
+    statements: Vec<Statement>,
+    wait: i64,
+}
+
+pub fn new() -> Migrations { Migrations { names: Vec.new(), statements: Vec.new(), wait: 60 } }
+
+impl Migrations {
+    // Starts a migration. The next statements are part of it.
+    pub fn add(&mut self, name: &str) -> &mut Migrations { self.names.push(text(name)); self }
+
+    // One statement, for every database or for only one of them.
+    pub fn sql(&mut self, s: &str) -> &mut Migrations { self.push(EVERY, s); self }
+    pub fn sqlite(&mut self, s: &str) -> &mut Migrations { self.push(number(Dialect.Sqlite), s); self }
+    pub fn mysql(&mut self, s: &str) -> &mut Migrations { self.push(number(Dialect.Mysql), s); self }
+    pub fn postgres(&mut self, s: &str) -> &mut Migrations { self.push(number(Dialect.Postgres), s); self }
+
+    // How many seconds to wait for another process that is applying one. 60 if it is not called.
+    pub fn set_wait(&mut self, seconds: i64) -> &mut Migrations { self.wait = seconds; self }
+
+    fn push(&mut self, only: i32, s: &str) {
+        self.statements.push(Statement { migration: self.names.len(), only: only, sql: text(s) });
+    }
+
+    // Where in statements is the one number k, from 0, of migration i. The length if there is none.
+    fn position(&self, i: usize, d: i32, k: i64) -> usize {
+        let mut left: i64 = k;
+        let mut at: usize = 0;
+        while at < self.statements.len() {
+            let only: i32 = self.statements[at].only;
+            if self.statements[at].migration == i + 1 && (only == EVERY || only == d) {
+                if left == 0 { return at; }
+                left = left - 1;
+            }
+            at = at + 1;
+        }
+        at
+    }
+
+    fn count(&self, i: usize, d: i32) -> i64 {
+        let mut n: i64 = 0;
+        while self.position(i, d, n) < self.statements.len() { n = n + 1; }
+        n
+    }
+
+    // A number that changes if the first n statements do. \r does not count, because Git can add it
+    // to the source. Two remainders, as one of 31 bits is too few and a longer one overflows.
+    fn checksum(&self, i: usize, d: i32, n: i64) -> i64 {
+        let mut a: i64 = 1;
+        let mut b: i64 = 1;
+        let mut k: i64 = 0;
+        while k < n {
+            let bytes: &[u8] = view(&self.statements[self.position(i, d, k)].sql).as_bytes();
+            let mut at: usize = 0;
+            while at <= bytes.len() {
+                // 256 ends a statement.
+                let c: i64 = if at < bytes.len() { bytes[at] as i64 } else { 256 };
+                if c != 13 {
+                    a = (a * 257 + c) % 2147483647;
+                    b = (b * 263 + c) % 2147483629;
+                }
+                at = at + 1;
+            }
+            k = k + 1;
+        }
+        a * 2147483648 + b
+    }
+
+    // What is wrong with the list, or empty.
+    fn problem(&self) -> String {
+        let mut o: String = String.new();
+        if self.statements.len() > 0 && self.statements[0].migration == 0 { o.push_str("a statement comes before the first add"); return o; }
+        let mut i: usize = 0;
+        while i < self.names.len() {
+            let name: &str = view(&self.names[i]);
+            let mut why: &str = "";
+            if !is_name(name) { why = " needs a name of up to 100 letters, digits, _, - and ."; }
+            let mut j: usize = 0;
+            while j < i { if view(&self.names[j]) == name { why = " is twice in the list"; } j = j + 1; }
+            let mut any: bool = false;
+            for s in &self.statements { if s.migration == i + 1 { any = true; } }
+            if !any { why = " has no statements"; }
+            if why.len() > 0 {
+                o.push_str("migration ");
+                o.push_str(name);
+                o.push_str(why);
+                return o;
+            }
+            i = i + 1;
+        }
+        o
+    }
+}
+
+fn number(d: Dialect) -> i32 { match d { Dialect.Sqlite => 1, Dialect.Mysql => 2, Dialect.Postgres => 3 } }
+
+// Safe to put in the SQL that an error message suggests.
+fn is_name(s: &str) -> bool {
+    let b: &[u8] = s.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c: i32 = b[i] as i32;
+        let letter: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+        // - . _ and digits
+        if !letter && c != 45 && c != 46 && c != 95 && !(c >= 48 && c <= 57) { return false; }
+        i = i + 1;
+    }
+    i > 0 && i <= 100
+}
+
+// A row of stent_migrations. Only MySQL has unfinished ones, because it saves each change to a table
+// on its own: the others save a whole migration and its row, or nothing.
+struct Record {
+    name: String,
+    saved: i64,    // how many of its statements are saved
+    running: i64,  // the number of the one that was started and is not known to have ended, or 0
+    checksum: i64, // of the saved ones
+    finished_at: Option<Timestamp>,
+}
+impl Model for Record {
+    fn table(&self) -> &str { "stent_migrations" }
+    fn map(&self, f: &mut Fields) -> Record {
+        Record {
+            name: col(f, "name", &self.name),
+            saved: col(f, "saved", &self.saved),
+            running: col(f, "running", &self.running),
+            checksum: col(f, "checksum", &self.checksum),
+            finished_at: opt(f, "finished_at", &self.finished_at),
+        }
+    }
+}
+
+// Applies the migrations that the database does not have, in order, and returns how many. It stops
+// at the first error, and db.message() says in which statement and what was saved.
+pub fn run(db: &mut dyn Database, m: &Migrations) -> Result<i64, DbError> {
+    let wrong: String = m.problem();
+    if wrong.len() > 0 { return Result.Err(stop(db, DbError.BadQuery, &wrong)); }
+    let mut applied: i64 = 0;
+    let mut since: i64 = now().micros;
+    loop {
+        enter();
+        let r: Result<i64, DbError> = next(db, m);
+        leave();
+        match r {
+            Result.Ok(n) => {
+                if n == 0 { return Result.Ok(applied); }
+                applied = applied + 1;
+                since = now().micros;
+            }
+            Result.Err(e) => {
+                // Nothing of what failed was saved, so it can be tried again.
+                let again: bool = match e { DbError.Conflict => true, _ => false };
+                if !again || now().micros - since >= m.wait * 1000000 { return Result.Err(e); }
+                nap();
+            }
+        }
+    }
+    Result.Ok(applied)
+}
+
+fn nap() {
+    let time: u64 = c_alloc(16);
+    if time == 0 { return; }
+    ptr_write_i64(time + 8, 100000000);
+    Nap.nanosleep(as_ptr(time), as_ptr(0));
+    release(time);
+}
+
+// Applies one migration and returns 1, or 0 if there are none left. One process at a time.
+fn next(db: &mut dyn Database, m: &Migrations) -> Result<i64, DbError> {
+    match db.dialect() {
+        Dialect.Sqlite => next_sqlite(db, m),
+        Dialect.Mysql => next_mysql(db, m),
+        Dialect.Postgres => next_postgres(db, m),
+    }
+}
+
+// Sets the message, and frees it.
+fn stop(db: &mut dyn Database, e: DbError, message: &String) -> DbError {
+    set_text(db.message(), text(view(message)));
+    free_buffer(message);
+    e
+}
+
+fn none() -> Vec<Value> { Vec.new() }
+
+// Whether a query with one value gives true, or a number that is not 0.
+fn ask(db: &mut dyn Database, sql: &str) -> Result<bool, DbError> {
+    let n: Result<i64, DbError> = ask_number(db, sql);
+    match n { Result.Ok(v) => Result.Ok(v != 0), Result.Err(e) => Result.Err(e) }
+}
+fn ask_number(db: &mut dyn Database, sql: &str) -> Result<i64, DbError> {
+    let r: Result<Vec<Vec<Value>>, DbError> = db.query(sql, &none());
+    match r {
+        Result.Ok(found) => {
+            let mut rows: Vec<Vec<Value>> = found;
+            let mut n: i64 = 0;
+            if rows.len() > 0 {
+                let row: &Vec<Value> = &rows[0];
+                match &row[0] { Value.Int(i) => { n = i; } Value.Bool(b) => { if b { n = 1; } } _ => {} }
+            }
+            free_table(&mut rows);
+            Result.Ok(n)
+        }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn busy(db: &mut dyn Database) -> DbError {
+    set_text(db.message(), text("another process is applying migrations"));
+    DbError.Conflict
+}
+
+// ---- PostgreSQL and SQLite: each migration in a transaction ----
+
+// The rows that point to one that is not there. If SQLite cannot tell, as many as there can be.
+fn orphans(db: &mut dyn Database) -> i64 {
+    let n: Result<i64, DbError> = ask_number(db, "SELECT COUNT(*) FROM pragma_foreign_key_check");
+    match n { Result.Ok(v) => v, Result.Err(_) => 9223372036854775807 }
+}
+
+fn whole(db: &mut dyn Database, m: &Migrations, check_keys: bool) -> Result<i64, DbError> {
+    let mut saved: i64 = -1;
+    let found: Result<i64, DbError> = pending(db, m, &mut saved);
+    let i: i64 = match found { Result.Ok(v) => v, Result.Err(e) => { return Result.Err(e); } };
+    if i < 0 { return Result.Ok(0); }
+    let d: i32 = number(db.dialect());
+    let n: i64 = m.count(i as usize, d);
+    // Some may be there from before the foreign keys were on.
+    let before: i64 = if check_keys { orphans(db) } else { 0 };
+    let mut k: i64 = 0;
+    while k < n {
+        let r: Result<i64, DbError> = db.execute(view(&m.statements[m.position(i as usize, d, k)].sql), &none());
+        match r {
+            Result.Ok(_) => {}
+            Result.Err(e) => { return Result.Err(failed(db, e, view(&m.names[i as usize]), k + 1, n, "Nothing of this migration was saved")); }
+        }
+        k = k + 1;
+    }
+    if check_keys && orphans(db) > before {
+        let mut o: String = about(view(&m.names[i as usize]));
+        o.push_str("it leaves rows that point to one that is not there. Nothing of this migration was saved");
+        return Result.Err(stop(db, DbError.Constraint, &o));
+    }
+    let done: Record = Record { name: text(view(&m.names[i as usize])), saved: n, running: 0, checksum: m.checksum(i as usize, d, n), finished_at: Option.Some(now()) };
+    let r: Result<i64, DbError> = stent.insert(db, &done);
+    match r { Result.Ok(_) => Result.Ok(1), Result.Err(e) => Result.Err(e) }
+}
+
+// Blood builds a function that is used as a value wrong if it comes after that use.
+fn whole_unchecked(db: &mut dyn Database, m: &Migrations) -> Result<i64, DbError> { whole(db, m, false) }
+fn whole_checked(db: &mut dyn Database, m: &Migrations) -> Result<i64, DbError> { whole(db, m, true) }
+
+// The transaction holds the lock, so it also works through a proxy that shares connections.
+fn whole_locked(db: &mut dyn Database, m: &Migrations) -> Result<i64, DbError> {
+    let mine: Result<bool, DbError> = ask(db, "SELECT pg_try_advisory_xact_lock(7599947254361547)");
+    match mine {
+        Result.Ok(yes) => { if !yes { return Result.Err(busy(db)); } }
+        Result.Err(e) => { return Result.Err(e); }
+    }
+    whole(db, m, false)
+}
+fn next_postgres(db: &mut dyn Database, m: &Migrations) -> Result<i64, DbError> {
+    let r: Result<i64, DbError> = stent.transaction(db, m, whole_locked);
+    r
+}
+
+// SQLite can change little of a table: the rest is making another one, copying the rows and dropping
+// the first. With foreign keys on, that DROP would delete the rows that point to the table, so they
+// are off meanwhile, as SQLite recommends. It ignores that inside a transaction.
+fn next_sqlite(db: &mut dyn Database, m: &Migrations) -> Result<i64, DbError> {
+    let keys: Result<bool, DbError> = ask(db, "PRAGMA foreign_keys");
+    let on: bool = match keys { Result.Ok(v) => v, Result.Err(e) => { return Result.Err(e); } };
+    if !on {
+        let plain: Result<i64, DbError> = stent.transaction(db, m, whole_unchecked);
+        return plain;
+    }
+    match db.execute("PRAGMA foreign_keys = OFF", &none()) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    let r: Result<i64, DbError> = stent.transaction(db, m, whole_checked);
+    // This only fails without memory, and then the program must not go on without them.
+    match db.execute("PRAGMA foreign_keys = ON", &none()) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    r
+}
+// ---- MySQL: one statement at a time ----
+
+fn next_mysql(db: &mut dyn Database, m: &Migrations) -> Result<i64, DbError> {
+    // The first change to a table would commit what the program has not finished.
+    match db.transaction(Step.Begin) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    match db.transaction(Step.Rollback) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    // The lock is of the whole server. If this program dies, the server keeps it until the statement
+    // that was running ends.
+    let mine: Result<bool, DbError> = ask(db, "SELECT GET_LOCK(CONCAT('stent:', SHA2(DATABASE(), 224)), 0)");
+    match mine {
+        Result.Ok(yes) => { if !yes { return Result.Err(busy(db)); } }
+        Result.Err(e) => { return Result.Err(e); }
+    }
+    let r: Result<i64, DbError> = by_parts(db, m);
+    let message: String = message_of(db);
+    let _r: Result<bool, DbError> = ask(db, "SELECT RELEASE_LOCK(CONCAT('stent:', SHA2(DATABASE(), 224)))");
+    set_text(db.message(), message);
+    r
+}
+
+fn by_parts(db: &mut dyn Database, m: &Migrations) -> Result<i64, DbError> {
+    let mut saved: i64 = -1;
+    let found: Result<i64, DbError> = pending(db, m, &mut saved);
+    let at: i64 = match found { Result.Ok(v) => v, Result.Err(e) => { return Result.Err(e); } };
+    if at < 0 { return Result.Ok(0); }
+    let i: usize = at as usize;
+    let d: i32 = number(db.dialect());
+    let n: i64 = m.count(i, d);
+    let name: &str = view(&m.names[i]);
+    if saved < 0 {
+        saved = 0;
+        let new: Record = Record { name: text(name), saved: 0, running: 0, checksum: m.checksum(i, d, 0), finished_at: Option.None };
+        let r: Result<i64, DbError> = stent.insert(db, &new);
+        match r { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    }
+    while saved < n {
+        // Before it starts, so that if this program dies the next one knows.
+        let started: Result<i64, DbError> = note(db, m, i, saved, saved + 1, false);
+        match started { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+        let r: Result<i64, DbError> = db.execute(view(&m.statements[m.position(i, d, saved)].sql), &none());
+        match r {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                let lost: bool = match e { DbError.Connection => true, _ => false };
+                if lost { return Result.Err(failed(db, e, name, saved + 1, n, "It is not known whether MySQL saved this statement")); }
+                let e2: DbError = failed(db, e, name, saved + 1, n, if saved == 0 { "Nothing of this migration was saved" }
+                    else { "MySQL saved the statements before it, and the next run goes on from this one" });
+                let message: String = message_of(db);
+                // If this fails too, the next run asks to look at the database.
+                let _r: Result<i64, DbError> = note(db, m, i, saved, 0, false);
+                set_text(db.message(), message);
+                return Result.Err(e2);
+            }
+        }
+        saved = saved + 1;
+        let ended: Result<i64, DbError> = note(db, m, i, saved, 0, false);
+        match ended { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    }
+    let r: Result<i64, DbError> = note(db, m, i, n, 0, true);
+    match r { Result.Ok(_) => Result.Ok(1), Result.Err(e) => Result.Err(e) }
+}
+
+fn note(db: &mut dyn Database, m: &Migrations, i: usize, saved: i64, running: i64, finished: bool) -> Result<i64, DbError> {
+    let name: String = text(view(&m.names[i]));
+    let row: Record = Record {
+        name: name, saved: saved, running: running, checksum: m.checksum(i, number(db.dialect()), saved),
+        finished_at: if finished { Option.Some(now()) } else { Option.None },
+    };
+    let mut q: Query = all();
+    q.filter(eq("name", &row.name));
+    let r: Result<i64, DbError> = stent.update(db, &row, &q);
+    q.clear();
+    r
+}
+
+// ---- What is left to do ----
+
+fn about(name: &str) -> String {
+    let mut o: String = String.new();
+    o.push_str("migration ");
+    o.push_str(name);
+    o.push_str(": ");
+    o
+}
+
+// Adds to the message of the database which statement it was and what was saved.
+fn failed(db: &mut dyn Database, e: DbError, name: &str, k: i64, n: i64, saved: &str) -> DbError {
+    let mut o: String = about(name);
+    o.push_str("statement ");
+    pad(&mut o, k, 0);
+    o.push_str(" of ");
+    pad(&mut o, n, 0);
+    o.push_str(": ");
+    let cause: String = message_of(db);
+    o.push_str(view(&cause));
+    o.push_str(". ");
+    o.push_str(saved);
+    match e { DbError.Timeout => o.push_str(". set_timeouts gives a connection more time"), _ => {} }
+    stop(db, e, &o)
+}
+
+// The table, and the first migration that is not finished, or -1. saved is how many of its statements
+// are, or -1 if it has no row. An error if the list does not match what was applied.
+fn pending(db: &mut dyn Database, m: &Migrations, saved: &mut i64) -> Result<i64, DbError> {
+    let mut there: bool = false;
+    match db.dialect() {
+        // With IF NOT EXISTS, PostgreSQL would print a notice every time.
+        Dialect.Postgres => {
+            let r: Result<bool, DbError> = ask(db, "SELECT to_regclass('stent_migrations') IS NOT NULL");
+            match r { Result.Ok(yes) => { there = yes; } Result.Err(e) => { return Result.Err(e); } }
+        }
+        _ => {}
+    }
+    if !there {
+        let r: Result<i64, DbError> = db.execute("CREATE TABLE IF NOT EXISTS stent_migrations(name VARCHAR(100) PRIMARY KEY, saved BIGINT NOT NULL, running BIGINT NOT NULL, checksum BIGINT NOT NULL, finished_at TIMESTAMP(6) NULL)", &none());
+        match r { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    }
+    let found: Result<Vec<Record>, DbError> = stent.find(db, &all());
+    match found {
+        Result.Ok(rows) => {
+            let mut records: Vec<Record> = rows;
+            let mut wrong: String = String.new();
+            let i: i64 = compare(m, number(db.dialect()), &records, saved, &mut wrong);
+            free_rows(&mut records);
+            if wrong.len() > 0 { return Result.Err(stop(db, DbError.Mismatch, &wrong)); }
+            Result.Ok(i)
+        }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn compare(m: &Migrations, d: i32, records: &Vec<Record>, saved: &mut i64, wrong: &mut String) -> i64 {
+    let mut first: i64 = -1;
+    let mut i: usize = 0;
+    while i < m.names.len() {
+        let name: &str = view(&m.names[i]);
+        let mut row: usize = 0;
+        while row < records.len() && view(&records[row].name) != name { row = row + 1; }
+        if row == records.len() {
+            if first < 0 { first = i as i64; }
+        } else {
+            let r: &Record = &records[row];
+            let finished: bool = match &r.finished_at { Option.Some(_) => true, Option.None => false };
+            let n: i64 = m.count(i, d);
+            let mut o: String = about(name);
+            if first >= 0 {
+                o.push_str("it is already in the database, but the one before it in the list is not: ");
+                o.push_str(view(&m.names[first as usize]));
+                o.push_str(". Put the new ones at the end");
+            } else if r.saved > n || r.running > n || (finished && r.saved != n) || m.checksum(i, d, r.saved) != r.checksum {
+                o.push_str(if finished { "it changed after it was applied. Leave it as it was, and make the change in a new one" }
+                    else { "the statements that were already saved have changed. Leave them as they were" });
+            } else if r.running > 0 {
+                unknown(&mut o, name, r.running, n, m.checksum(i, d, r.running));
+            } else {
+                if !finished { first = i as i64; *saved = r.saved; }
+                free_buffer(&o);
+                i = i + 1;
+                continue;
+            }
+            *wrong = o;
+            return -1;
+        }
+        i = i + 1;
+    }
+    // Without anything to apply, it is an older version of the program, which can go on. With
+    // something, it can be one that was applied with another name.
+    if first >= 0 {
+        for r in records {
+            let mut known: bool = false;
+            for name in &m.names { if view(name) == view(&r.name) { known = true; } }
+            if !known {
+                let mut o: String = about(view(&r.name));
+                o.push_str("it is in the database but not in the list, so nothing new is applied. Do not remove or rename one that was applied");
+                *wrong = o;
+                return -1;
+            }
+        }
+    }
+    first
+}
+
+// Only a person can tell what happened, by looking at the tables.
+fn unknown(o: &mut String, name: &str, k: i64, n: i64, checksum: i64) {
+    o.push_str("the program or the connection ended during statement ");
+    pad(o, k, 0);
+    o.push_str(" of ");
+    pad(o, n, 0);
+    o.push_str(", and it is not known whether MySQL saved it. Look at the database. If it did: UPDATE stent_migrations SET running = 0, saved = ");
+    pad(o, k, 0);
+    o.push_str(", checksum = ");
+    pad(o, checksum, 0);
+    o.push_str(" WHERE name = '");
+    o.push_str(name);
+    o.push_str("'. If it did not: UPDATE stent_migrations SET running = 0 WHERE name = '");
+    o.push_str(name);
+    o.push_str("'");
+}

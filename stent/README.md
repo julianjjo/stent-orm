@@ -2,7 +2,7 @@
 
 Define your own models, and use them on SQLite, MySQL and PostgreSQL with the same code.
 
-It is early: there are no migrations or relations yet.
+It is early: there are no relations yet.
 
 ## Models
 
@@ -78,18 +78,29 @@ let found: Result<Vec<Product>, DbError> = stent.find(db, &q);
 let added: Result<i64, DbError> = stent.insert(db, &product);
 let changed: Result<i64, DbError> = stent.update(db, &Stock { stock: 0 }, &q2);
 let removed: Result<i64, DbError> = stent.delete(db, "products", &q2);
+let how_many: Result<i64, DbError> = stent.count(db, "products", &q2);
+let id: Result<i64, DbError> = stent.insert_id(db, &new_user, "id");
+let loaded: Result<i64, DbError> = stent.insert_many(db, &products); // a Vec<Product>
 ```
 
-Comparisons are `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `is_null` and `not_null`, joined with AND.
+Comparisons are `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `is_null`, `not_null` and `is_in`. Each `filter` is
+joined to the others with AND, and `or` and `and` make one condition of two:
+
+```blood
+// (stock = 0 OR (price > 100 AND weight IS NULL)) AND sku IN (...)
+q.filter(or(eq("stock", &0), and(gt("price", &100.0), is_null("weight"))));
+q.filter(is_in("sku", &skus)); // a Vec<String>
+```
+
+An `or` is always in parentheses, so it never reaches more rows than the other filters allow.
+`is_in` with an empty list is no row, also in `update` and `delete`.
+
 `&all()` alone means every row, also in `update` and `delete`. Struct literals cannot go inside the
 head of a `match`: Blood does not parse it, so give them a name first.
 
 `insert`, `update` and `delete` return how many rows they inserted, matched or deleted. A row that
 already had the new values counts, on the three databases. So "do this only once" is an update with
 a condition, and checking that it returned 1.
-
-For anything else there is `db.execute(sql, &params)` and `db.query(sql, &params)`, where the
-placeholders are the database's own.
 
 A negative `limit` is `BadQuery`, so that a wrong calculation does not become "every row".
 
@@ -101,6 +112,43 @@ not. If it matters, as in codes and tokens, declare the column with an exact com
 Values never go into the SQL. Table and column names do, so they are quoted and can only have
 ASCII letters, digits and `_`; anything else is `DbError.BadQuery`.
 
+`count` takes no order or limit. To show a page and the total, count first and then add them to the
+same query.
+
+### Generated ids
+
+`insert_id` returns the id that the database gave to the new row. The model must leave that column
+out, so it is a DTO, and the last argument says its name:
+
+```blood
+pub struct NewUser { pub name: String } // users has an id that the database generates
+
+let id: Result<i64, DbError> = stent.insert_id(db, &NewUser { name: text("Ana") }, "id");
+```
+
+It works with `INTEGER PRIMARY KEY` in SQLite (3.35 or later), `AUTO_INCREMENT` in MySQL and `SERIAL`
+or `IDENTITY` in PostgreSQL. If the database gives no integer, it is `Mismatch`, but **the row is already
+there**: use a transaction if that matters. MySQL always returns its `AUTO_INCREMENT` column, whatever
+the name says.
+
+### Many rows at once
+
+`insert_many` inserts all the rows or none, and returns how many. It puts as many as it can in each
+statement. SQLite takes 32766 values in one, and MySQL and PostgreSQL 65535, counting one for each
+column of each row. If they do not fit in one, it uses a transaction.
+
+- **Inside a transaction of yours**, return its error, as with any other. If you hide it, some of the rows
+  can be saved.
+- It does not return the generated ids, because not every database says which is of which row. If you
+  need them, call `insert_id` for each row in a transaction.
+- A query with more values than that, such as an `is_in` with a very long list, is `BadQuery`.
+  `stent.max_params(&db.dialect())` is the limit.
+
+### Other SQL
+
+For anything else there is `db.execute(sql, &params)` and `db.query(sql, &params)`, where the
+placeholders are the database's own.
+
 ### What the drivers ask the database for
 
 So that wrong data is an error on the three databases, and not something that you find out later:
@@ -109,7 +157,8 @@ So that wrong data is an error on the three databases, and not something that yo
   changed, with no error. The rest of the server's `sql_mode` stays.
 - **SQLite: foreign keys.** It ignores them unless each connection turns them on. `DROP TABLE` then also
   deletes the children declared `ON DELETE CASCADE`. To rebuild a table, run
-  `PRAGMA foreign_keys = OFF` before, outside a transaction, and `ON` after.
+  `PRAGMA foreign_keys = OFF` before, outside a transaction, and `ON` after. [Migrations](#migrations)
+  do it for you.
 
 ## Transactions
 
@@ -142,6 +191,81 @@ match updated {
 
 Reading the code first and marking it afterwards is not safe, not even in a transaction.
 `otp_race.sh` checks this with eight processes on each database.
+
+## Migrations
+
+The changes to the tables go in a list, in order. The database remembers which ones it has, in the
+table `stent_migrations`, and `run` applies the rest:
+
+```blood
+mod stent_migrate;
+use stent_migrate.{Migrations};
+
+pub fn migrations() -> Migrations {
+    let mut m: Migrations = stent_migrate.new();
+    m.add("0001_users")
+        .sql("CREATE TABLE users(id BIGINT PRIMARY KEY, name VARCHAR(100) NOT NULL)");
+    m.add("0002_user_email")
+        .sql("ALTER TABLE users ADD COLUMN email VARCHAR(100)")
+        .sql("CREATE UNIQUE INDEX users_email ON users(email)");
+    m
+}
+
+let applied: Result<i64, DbError> = stent_migrate.run(db, &migrations());
+```
+
+It returns how many it applied, and 0 if there was nothing to do, so it can run each time that the
+application starts. [`example/migrate.blood`](../example/migrate.blood) is a whole program.
+
+- **Each `sql` is one statement.** `sqlite`, `mysql` and `postgres` instead of `sql` are only for that
+  database. A migration with nothing for the current one counts as applied.
+- **Several processes can run it at once.** One applies each migration and the others wait, up to 60
+  seconds without progress, or what `m.set_wait(seconds)` says. Then the error is `Conflict`.
+- **Add at the end, and never change one that was applied.** Changing its SQL, even a space, renaming
+  it, or putting a new one before it is `Mismatch`, and nothing is applied. To undo something, add
+  another migration.
+- An older version of the program, without the newest migrations, still starts.
+- If the tables exist already, start with a migration that makes them with `IF NOT EXISTS`.
+- **Time limits apply**, also here. Give the connection a longer one, or none, with `set_timeouts(10, 0)`.
+
+### If one fails
+
+`run` stops there. `db.message()` says which statement failed, why, and what was saved:
+
+| | What was saved | The next `run` |
+|---|---|---|
+| SQLite, PostgreSQL | Nothing of that migration | Starts it again |
+| MySQL | **The statements before the one that failed**: MySQL cannot undo a `CREATE` or an `ALTER` | Goes on from the one that failed, which you can correct |
+| MySQL, if the program or the connection ended in the middle | **It is not known**: the server may have finished the statement | Is an error until you look. The message has the SQL for each case |
+
+So in MySQL, prefer migrations of one statement.
+
+### Changing a table in SQLite
+
+SQLite can add, rename and drop a column, and little else. For the rest, make another table, copy the
+rows, drop the first one and rename, in that order:
+
+```blood
+m.add("0003_required_email")
+    .sqlite("CREATE TABLE users_new(id BIGINT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)")
+    .sqlite("INSERT INTO users_new(id, name, email) SELECT id, name, email FROM users")
+    .sqlite("DROP TABLE users")
+    .sqlite("ALTER TABLE users_new RENAME TO users")
+    .sqlite("CREATE UNIQUE INDEX users_email ON users(email)") // they go with the old table
+    .mysql("ALTER TABLE users MODIFY email VARCHAR(100) NOT NULL")
+    .postgres("ALTER TABLE users ALTER COLUMN email SET NOT NULL");
+```
+
+With foreign keys on, that `DROP` would also delete the rows that point to the table with
+`ON DELETE CASCADE`. `run` turns them off meanwhile, and then checks that no row was left pointing to
+nothing.
+
+### What it does not do
+
+- Compare your models with the tables, or write the SQL.
+- `BEGIN` and `COMMIT` inside a migration, and what PostgreSQL does not allow in a transaction, such as
+  `CREATE INDEX CONCURRENTLY`. Run that one apart, with `db.execute`.
+- Triggers and procedures in MySQL, which it does not accept as prepared statements.
 
 ## Connection pool
 
@@ -323,12 +447,16 @@ framework, or fake the database in a test.
 [`example/`](../example) shows it: `shop.blood` is the application, `main.blood` runs it on the
 three databases, and `shop_test.blood` tests it with none.
 
+An implementation of `query` must answer an `INSERT` for `insert_id` with one row that has the id. On
+MySQL, which has no `RETURNING`, the driver does it.
+
 To store your own type in a column, implement `Column` for it. If it has a `String` or a `Vec<u8>`,
 make it in `load` with `stent.text` or `stent.copy_bytes`, and implement `release` for `free_rows`.
 
 ## Using it
 
-Blood has no packages: copy `stent.blood` and the driver you need next to your program, and link
+Blood has no packages: copy `stent.blood`, the driver you need and, if you use them,
+`stent_pool.blood` and `stent_migrate.blood` next to your program, and link
 the client library as [`prototype/Dockerfile`](../prototype/Dockerfile) does. Build with
 `blood build --no-parallel`: see below.
 
@@ -366,6 +494,9 @@ Found with the compiler pinned in the Dockerfile:
 - **Calling a generic function from another one**, if it does anything that depends on the type. It
   compiles, and crashes. So `find` and the others do that part themselves, and the rest is in functions
   that are not generic.
+- **Passing a function that is defined further down in the file**, such as to `transaction` or to the
+  `run` of a pool. It compiles, and crashes when it is called. Define it before the function that
+  passes it.
 - **Returning a reference to a variable of the function.** Blood allows it, but never frees that memory,
   and later takes others at the same address for old ones.
 - **Freeing a list or text that was read with `as_str`, `get`, `first` or `last`.** Blood remembers the
@@ -373,7 +504,9 @@ Found with the compiler pinned in the Dockerfile:
   keeps that memory and uses it again.
 - **Naming a function like one of Blood's**, such as `alloc`. Another module that imports it gets
   Blood's, without a warning.
-- **Constants in generic functions.** Depending on the rest of the program, the compiler may not find
-  them (`E0801`), so the ORM has none there.
+- **Some functions and constants in generic functions** (`E0801`). The compiler mixes up two lists of
+  names, and a type parameter such as `T` can hide any function or constant, depending on the names
+  that come before it in the file. Declaring the type parameters at the top of the file avoids it, as
+  `enum TypeNames` does in `stent.blood`. Do the same if your own generic functions fail to build.
 - **Type errors in an imported module's functions** are only warnings. `test.sh` turns them into
   failures; do the same in your build.

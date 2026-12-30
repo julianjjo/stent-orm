@@ -57,6 +57,60 @@ fn each_dialect_has_its_placeholders_and_quotes() {
     update_sql(3, "UPDATE \"pairs\" SET \"id\" = $1, \"note\" = $2 WHERE \"id\" = $3 AND \"note\" IS NULL");
 }
 
+fn find_sql(q: &Query) -> String {
+    let mut db: Recorder = recorder(3, 2);
+    match find_pairs(&mut db as &mut dyn Database, q) { Result.Ok(_) => {} Result.Err(_) => panic("error") }
+    db.sql
+}
+fn find_pairs(db: &mut dyn Database, q: &Query) -> Result<Vec<Pair>, DbError> { find(db, q) }
+
+#[test]
+fn an_or_is_always_in_parentheses() {
+    let mut two: Vec<i64> = Vec.new();
+    two.push(1); two.push(2);
+    let mut q: Query = all();
+    q.filter(or(eq("id", &1), and(is_null("note"), is_in("id", &two)))).filter(ne("id", &3));
+    assert_eq_str(find_sql(&q).as_str(), "SELECT \"id\", \"note\" FROM \"pairs\" WHERE (\"id\" = $1 OR (\"note\" IS NULL AND \"id\" IN ($2, $3))) AND \"id\" <> $4");
+    let none: Vec<i64> = Vec.new();
+    q.clear();
+    q.filter(or(is_in("id", &none), eq("id", &1)));
+    assert_eq_str(find_sql(&q).as_str(), "SELECT \"id\", \"note\" FROM \"pairs\" WHERE (1 = 0 OR \"id\" = $1)");
+}
+
+// A transaction that cannot begin, commit, or insert, as asked.
+struct Broken { on: i32, error: String, steps: String, sent: i32 }
+impl Database for Broken {
+    fn dialect(&self) -> Dialect { Dialect.Sqlite }
+    fn message(&mut self) -> &mut String { &mut self.error }
+    fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> { self.sent = self.sent + 1; Result.Ok(1) }
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> { Result.Err(DbError.Connection) }
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+        let n: i32 = match step { Step.Begin => 1, Step.Commit => 2, Step.Rollback => 3 };
+        self.steps.push_str(match step { Step.Begin => "begin ", Step.Commit => "commit ", Step.Rollback => "rollback " });
+        if n == self.on { return Result.Err(DbError.Connection); }
+        Result.Ok(0)
+    }
+}
+
+fn insert_17000(on: i32, steps: &str, sent: i32) {
+    let mut db: Broken = Broken { on: on, error: String.new(), steps: String.new(), sent: 0 };
+    let mut rows: Vec<Pair> = Vec.new();
+    let mut i: i64 = 0;
+    while i < 17000 { rows.push(Pair { id: i, note: Option.None }); i = i + 1; }
+    match insert_many(&mut db as &mut dyn Database, &rows) {
+        Result.Ok(_) => panic("accepted"),
+        Result.Err(e) => match e { DbError.Connection => {} _ => panic("wrong error") },
+    }
+    assert_eq_str(db.steps.as_str(), steps);
+    assert_eq_int(db.sent, sent);
+}
+
+#[test]
+fn many_rows_are_not_inserted_without_their_transaction() {
+    insert_17000(1, "begin ", 0);
+    insert_17000(2, "begin commit rollback ", 2);
+}
+
 #[test]
 fn only_plain_names_are_accepted() {
     assert(is_name("users"));

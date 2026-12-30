@@ -1,0 +1,49 @@
+// Applies the migrations of the example. It can run before each start of the application, also from
+// several machines at once: each migration is applied by one of them, and the others wait.
+//
+//     migrate sqlite|mysql|postgres
+
+mod stent;
+mod stent_sqlite;
+mod stent_mysql;
+mod stent_postgres;
+mod stent_migrate;
+mod migrations;
+use stent.{Database, DbError};
+use stent_sqlite.{Sqlite};
+use stent_mysql.{Mysql};
+use stent_postgres.{Postgres};
+
+fn go(db: &mut dyn Database, opened: Result<i64, DbError>) -> i32 {
+    match opened { Result.Ok(_) => {} Result.Err(_) => { println_str(db.message().as_str()); return 1; } }
+    let applied: Result<i64, DbError> = stent_migrate.run(db, &migrations.migrations());
+    match applied {
+        Result.Ok(n) => { print_str("applied "); println_i64(n); 0 }
+        Result.Err(_) => { println_str(db.message().as_str()); 1 }
+    }
+}
+
+fn main() -> i32 {
+    let which: &str = args_get(1);
+    let mut code: i32 = 0;
+    if which == "sqlite" {
+        let mut db: Sqlite = stent_sqlite.new();
+        let r: Result<i64, DbError> = db.open("app.db");
+        code = go(&mut db as &mut dyn Database, r);
+        db.close();
+    } else if which == "mysql" {
+        let mut db: Mysql = stent_mysql.new();
+        // A change to a large table can take long.
+        db.set_timeouts(10, 0);
+        let r: Result<i64, DbError> = db.connect("mysql", 3306, "stent", "stent", "stent");
+        code = go(&mut db as &mut dyn Database, r);
+        db.close();
+    } else {
+        let mut db: Postgres = stent_postgres.new();
+        db.set_timeouts(10, 0);
+        let r: Result<i64, DbError> = db.connect("");
+        code = go(&mut db as &mut dyn Database, r);
+        db.close();
+    }
+    code
+}

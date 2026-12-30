@@ -45,6 +45,18 @@ fn a_failed_connection_says_why_and_is_not_usable() {
 }
 
 #[test]
+fn only_an_insert_that_generates_an_id_answers_with_one() {
+    let mut db: Mysql = connected();
+    contract.sql(&mut db as &mut dyn Database, "CREATE TEMPORARY TABLE a(id BIGINT PRIMARY KEY AUTO_INCREMENT, n INT)");
+    contract.sql(&mut db as &mut dyn Database, "CREATE TEMPORARY TABLE b(n INT)");
+    let one: Vec<Vec<Value>> = expect_rows(&mut db, "INSERT INTO a(n) VALUES (1), (2)", "ok");
+    assert(one.len() == 1 && is_int(&one[0][0], 1));
+    assert_eq_usize(expect_rows(&mut db, "INSERT INTO b VALUES (1)", "ok").len(), 0);
+    assert_eq_usize(expect_rows(&mut db, "UPDATE a SET n = 3", "ok").len(), 0);
+    db.close();
+}
+
+#[test]
 fn every_integer_type_is_read_whole() {
     let mut db: Mysql = connected();
     contract.sql(&mut db as &mut dyn Database, "CREATE TEMPORARY TABLE n(a TINYINT, b SMALLINT, c MEDIUMINT, d INT, e BIGINT, f FLOAT, g TEXT, h CHAR(3))");
