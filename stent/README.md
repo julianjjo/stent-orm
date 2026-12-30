@@ -45,6 +45,8 @@ only those.
 | `Date` | `DATE` (text) | `DATE` | `DATE` |
 | `Timestamp` | `DATETIME` (text) | `DATETIME(6)`, `TIMESTAMP(6)` | `TIMESTAMP`, `TIMESTAMPTZ` |
 | `Decimal` | **`TEXT`** | `DECIMAL` | `NUMERIC` |
+| `Uuid` | `TEXT` | `CHAR(36)` | `UUID` |
+| `Json` | `TEXT` | `JSON` | `JSONB`, `JSON` |
 
 Any of them can be an `Option`, with `opt`. A column of another type is `DbError.Mismatch`.
 
@@ -55,6 +57,8 @@ let cents: Option<i64> = price.units_at(2);              // to do sums; never ro
 let born: Option<Date> = stent.date(2024, 2, 29);        // None if there is no such day
 let expires: Timestamp = Timestamp { micros: stent.now().micros + 300 * 1000000 };
 println_str(expires.to_text().as_str());                 // 2026-12-30 14:05:00.250000
+let id: Uuid = stent.new_uuid();                         // or parse_uuid, from a text
+let extra: Json = Json { text: text("{\"color\": \"red\"}") };
 ```
 
 - **`Timestamp` is always UTC**, with microseconds. The drivers set the connection to UTC, so that
@@ -67,6 +71,14 @@ println_str(expires.to_text().as_str());                 // 2026-12-30 14:05:00.
   `ge` are `BadQuery`, and `order_by` sorts it as text, where 9 goes after 10. If you need
   those, store the units in an `i64`.
 - Dates go from year 1 to 9999.
+- **`new_uuid` is all by chance** (version 4), so it says nothing about when or where it was made. In
+  MySQL and SQLite a `Uuid` is always written as text in lower case. In a `BINARY(16)` column of MySQL,
+  inserting one is an error and a filter finds nothing.
+- **`Json` is the text of the document**, and your program reads and writes what is in it. MySQL and
+  PostgreSQL refuse what is not JSON. SQLite takes anything, unless the column has
+  `CHECK (json_valid(data))`. `JSON` in MySQL and `JSONB` give it back with other spaces and order.
+- A `Json` cannot be in a condition: that is `BadQuery`, because the databases do not agree on when two
+  documents are equal. For what is inside one, write the SQL with `db.query`.
 
 ## Operations
 

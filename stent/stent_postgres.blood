@@ -52,6 +52,7 @@ const OID_INT8: i32 = 20;
 const OID_INT2: i32 = 21;
 const OID_INT4: i32 = 23;
 const OID_TEXT: i32 = 25;
+const OID_JSON: i32 = 114;
 const OID_FLOAT8: i32 = 701;
 const OID_BPCHAR: i32 = 1042;
 const OID_VARCHAR: i32 = 1043;
@@ -59,6 +60,8 @@ const OID_DATE: i32 = 1082;
 const OID_TIMESTAMP: i32 = 1114;
 const OID_TIMESTAMPTZ: i32 = 1184;
 const OID_NUMERIC: i32 = 1700;
+const OID_UUID: i32 = 2950;
+const OID_JSONB: i32 = 3802;
 
 const GRACE: i64 = 5; // seconds for the server to stop a statement and say so
 const SLICE: i64 = 100; // milliseconds
@@ -127,6 +130,13 @@ fn bind_value(p: &Params, i: u64, v: &Value, free: u64) {
         Value.Int(n) => { ptr_write_i64(cell, n); swap(cell); set_param(p, i, OID_INT8, cell, 8); }
         Value.Float(x) => { ptr_write_f64(cell, x); swap(cell); set_param(p, i, OID_FLOAT8, cell, 8); }
         Value.Text(s) => set_param(p, i, OID_TEXT, addr_of(str_ptr(view(&s))), s.len() as i32),
+        Value.Uuid(high, low) => {
+            ptr_write_i64(cell, high); swap(cell);
+            ptr_write_i64(cell + 8, low); swap(cell + 8);
+            set_param(p, i, OID_UUID, cell, 16);
+        }
+        // Its binary format is the text. PostgreSQL turns it into JSONB if the column is.
+        Value.Json(s) => set_param(p, i, OID_JSON, addr_of(str_ptr(view(&s))), s.len() as i32),
     }
 }
 
@@ -502,6 +512,10 @@ impl Postgres {
             else if oid == OID_INT8 || oid == OID_INT4 || oid == OID_INT2 { row.push(Value.Int(read_int(addr_of(p), n as u64))); }
             else if oid == OID_FLOAT8 { row.push(Value.Float(read_f64(addr_of(p)))); }
             else if oid == OID_TEXT || oid == OID_VARCHAR || oid == OID_BPCHAR { row.push(Value.Text(copy_str(p, n as usize))); }
+            else if oid == OID_UUID { row.push(Value.Uuid(read_int(addr_of(p), 8), read_int(addr_of(p) + 8, 8))); }
+            else if oid == OID_JSON { row.push(Value.Json(copy_str(p, n as usize))); }
+            // The text after a byte with the version of the format, which has always been 1.
+            else if oid == OID_JSONB { row.push(Value.Json(copy_str(@unsafe { as_ptr(addr_of(p) + 1) as *const u8 }, n as usize - 1))); }
             else if oid == OID_BOOL { row.push(Value.Bool(ptr_read_u8(addr_of(p)) != 0)); }
             else if oid == OID_BYTEA { row.push(Value.Bytes(read_bytes(p, n as usize))); }
             else if oid == OID_NUMERIC || oid == OID_DATE || oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ {

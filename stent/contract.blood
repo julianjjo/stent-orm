@@ -2,7 +2,7 @@
 // cannot drift apart. A new driver should pass it too.
 
 mod stent;
-use stent.{Step, Date, Timestamp, Decimal, date, parse_timestamp, parse_decimal, Database, DbError, Value, Column, Model, Fields, Query, text, col, opt, all, eq, ne, lt, le, gt, ge, is_null, not_null};
+use stent.{Step, Date, Timestamp, Decimal, date, parse_timestamp, parse_decimal, Database, DbError, Value, Uuid, Json, Column, Model, Fields, Query, text, col, opt, all, eq, ne, lt, le, gt, ge, is_null, not_null};
 
 struct Item { id: i64, name: String, score: f64, note: Option<String>, order: Option<i32> }
 impl Model for Item {
@@ -77,6 +77,13 @@ impl Model for Kind {
             seen2: opt(f, "seen2", &self.seen2),
             data2: opt(f, "data2", &self.data2),
         }
+    }
+}
+struct Doc { id: Uuid, parent: Option<Uuid>, data: Json, extra: Option<Json> }
+impl Model for Doc {
+    fn table(&self) -> &str { "docs" }
+    fn map(&self, f: &mut Fields) -> Doc {
+        Doc { id: col(f, "id", &self.id), parent: opt(f, "parent", &self.parent), data: col(f, "data", &self.data), extra: opt(f, "extra", &self.extra) }
     }
 }
 struct Seen { seen: Timestamp }
@@ -180,6 +187,7 @@ pub fn run(db: &mut dyn Database) {
     println_str("mismatches"); mismatches(db);
     println_str("transactions"); transactions(db);
     println_str("kinds"); kinds(db);
+    println_str("documents"); documents(db);
     println_str("memory"); memory(db);
 }
 
@@ -553,6 +561,67 @@ fn kinds(db: &mut dyn Database) {
     let mut none: Query = all(); none.filter(eq("id", &5)); expect_kinds(db, &none, "");
 }
 
+fn uuid(s: &str) -> Uuid { match stent.parse_uuid(s) { Option.Some(u) => u, Option.None => panic("not a UUID") } }
+
+fn docs(db: &mut dyn Database, q: &Query) -> Vec<Doc> {
+    let r: Result<Vec<Doc>, DbError> = stent.find(db, q);
+    match r {
+        Result.Ok(v) => v,
+        Result.Err(e) => { println_str(error_name(e)); println_str(db.message().as_str()); panic("find failed") }
+    }
+}
+
+// Written as MySQL and JSONB give it back.
+const DOCUMENT: &str = "{\"a\": [1, null, \"ñ🩸'\\\"\"]}";
+
+fn documents(db: &mut dyn Database) {
+    sql(db, "DROP TABLE IF EXISTS docs");
+    sql(db, match db.dialect() {
+        stent.Dialect.Sqlite => "CREATE TEMPORARY TABLE docs(id TEXT PRIMARY KEY, parent TEXT, data TEXT NOT NULL CHECK (json_valid(data)), extra TEXT)",
+        stent.Dialect.Mysql => "CREATE TEMPORARY TABLE docs(id CHAR(36) PRIMARY KEY, parent CHAR(36), data JSON NOT NULL, extra JSON)",
+        stent.Dialect.Postgres => "CREATE TEMPORARY TABLE docs(id UUID PRIMARY KEY, parent UUID, data JSONB NOT NULL, extra JSON)",
+    });
+    let low: Uuid = uuid("00000000-0000-0000-0000-0000000000ff");
+    let high: Uuid = uuid("FEDCBA98-7654-3210-8000-ABCDEF012345");
+    let one: Doc = Doc { id: low, parent: Option.None, data: Json { text: text(DOCUMENT) }, extra: Option.None };
+    let r1: Result<i64, DbError> = stent.insert(db, &one);
+    assert_eq_i64(count(db, r1), 1);
+    let two: Doc = Doc { id: high, parent: Option.Some(low), data: Json { text: text("[]") }, extra: Option.Some(Json { text: text("{\"b\": 0.5}") }) };
+    let r2: Result<i64, DbError> = stent.insert(db, &two);
+    assert_eq_i64(count(db, r2), 1);
+    let r3: Result<i64, DbError> = stent.insert(db, &two);
+    expect_error(db, r3, "duplicate");
+
+    let mut q: Query = all();
+    q.order_by("id");
+    let v: Vec<Doc> = docs(db, &q);
+    assert_eq_usize(v.len(), 2);
+    assert_eq_str(v[0].id.to_text().as_str(), "00000000-0000-0000-0000-0000000000ff");
+    assert_eq_str(v[0].data.text.as_str(), DOCUMENT);
+    match &v[0].parent { Option.None => {} _ => panic("NULL came back as a UUID") }
+    match &v[0].extra { Option.None => {} _ => panic("NULL came back as JSON") }
+    assert_eq_str(v[1].id.to_text().as_str(), "fedcba98-7654-3210-8000-abcdef012345");
+    assert_eq_str(v[1].data.text.as_str(), "[]");
+    match &v[1].parent { Option.Some(u) => assert(u.high == low.high && u.low == low.low), _ => panic("UUID came back as NULL") }
+    match &v[1].extra { Option.Some(j) => assert_eq_str(j.text.as_str(), "{\"b\": 0.5}"), _ => panic("JSON came back as NULL") }
+
+    let mut child: Query = all();
+    child.filter(eq("parent", &low));
+    let c: Vec<Doc> = docs(db, &child);
+    assert_eq_usize(c.len(), 1);
+    assert(c[0].id.high == high.high && c[0].id.low == high.low);
+    // The databases do not agree on when two documents are equal.
+    let mut same: Query = all();
+    same.filter(eq("data", &one.data));
+    let r4: Result<Vec<Doc>, DbError> = stent.find(db, &same);
+    expect_error(db, found(r4), "bad query");
+    assert_eq_str(db.message().as_str(), "JSON cannot be compared, in column data");
+    let broken: Doc = Doc { id: stent.new_uuid(), parent: Option.None, data: Json { text: text("{") }, extra: Option.None };
+    let r5: Result<i64, DbError> = stent.insert(db, &broken);
+    match r5 { Result.Ok(_) => panic("accepted what is not JSON"), Result.Err(_) => {} }
+    assert_eq_usize(docs(db, &all()).len(), 2);
+}
+
 // ---- Memory ----
 
 bridge "C" Files {
@@ -642,6 +711,9 @@ fn one_request(db: &mut dyn Database, i: i64) {
         Result.Ok(l) => { let mut labels: Vec<Labelled> = l; assert_eq_str(labels[0].name.words.as_str(), "Ñandú"); stent.free_rows(&mut labels); }
         Result.Err(_) => panic("find failed"),
     }
+    let mut papers: Vec<Doc> = docs(db, &all());
+    assert_eq_usize(papers.len(), 2);
+    stent.free_rows(&mut papers);
     let wrong: Result<Vec<WrongType>, DbError> = stent.find(db, &all());
     expect_error(db, found_rows(wrong), "mismatch");
     let answer: Result<Vec<Vec<Value>>, DbError> = db.query("SELECT id, name, note FROM items", &no_params());

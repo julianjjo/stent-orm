@@ -6,6 +6,7 @@ bridge "C" Libc {
     fn free(p: *mut u8);
     fn strlen(s: *const u8) -> usize;
     fn clock_gettime(clock: i32, out: *mut u8) -> i32;
+    fn getrandom(out: *mut u8, n: usize, flags: u32) -> i64;
 }
 
 // What a column can hold on its way to or from a database.
@@ -19,6 +20,8 @@ pub enum Value {
     Bytes(Vec<u8>),
     Date(i32),         // the field of a Date
     Timestamp(i64),    // the field of a Timestamp
+    Uuid(i64, i64),    // the fields of a Uuid
+    Json(String),      // the field of a Json
 }
 
 // The same error whatever the database. Database.message() has the details.
@@ -316,6 +319,69 @@ impl Decimal {
     }
 }
 
+// ---- UUID and JSON ----
+
+// Its 16 bytes, as two big-endian numbers.
+pub struct Uuid { pub high: i64, pub low: i64 }
+
+// A JSON document as text. The ORM does not look inside: MySQL and PostgreSQL refuse what is not
+// JSON, and SQLite does not.
+pub struct Json { pub text: String }
+
+// A new one, all by chance (version 4), from the system's source of secure random numbers.
+pub fn new_uuid() -> Uuid {
+    let at: u64 = c_alloc(16);
+    if at == 0 || Libc.getrandom(as_ptr(at), 16, 0) != 16 { panic("no random numbers"); }
+    let mut high: i64 = 0;
+    let mut low: i64 = 0;
+    let mut i: u64 = 0;
+    while i < 8 {
+        high = (high << 8) | ptr_read_u8(at + i) as i64;
+        low = (low << 8) | ptr_read_u8(at + 8 + i) as i64;
+        i = i + 1;
+    }
+    release(at);
+    // The version is the 13th digit, and the two highest bits of the 17th are always 10.
+    Uuid { high: (high & -61441) | 16384, low: (low & 4611686018427387903) | (-9223372036854775807 - 1) }
+}
+
+// 0190163d-8694-739b-aea5-966c26f8ad91, also in capitals, or None.
+pub fn parse_uuid(s: &str) -> Option<Uuid> {
+    let b: &[u8] = s.as_bytes();
+    if b.len() != 36 { return Option.None; }
+    let mut high: i64 = 0;
+    let mut low: i64 = 0;
+    let mut i: usize = 0;
+    while i < 36 {
+        let c: i64 = b[i] as i64;
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return Option.None; }
+        } else {
+            let digit: i64 = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { -1 };
+            if digit < 0 { return Option.None; }
+            if i < 18 { high = (high << 4) | digit; } else { low = (low << 4) | digit; }
+        }
+        i = i + 1;
+    }
+    Option.Some(Uuid { high: high, low: low })
+}
+
+impl Uuid {
+    // Always in lower case, so that two equal ones are the same text.
+    pub fn to_text(&self) -> String {
+        let mut o: String = String.new();
+        let mut i: i64 = 0;
+        while i < 32 {
+            if i == 8 || i == 12 || i == 16 || i == 20 { o.push('-'); }
+            let half: i64 = if i < 16 { self.high } else { self.low };
+            let digit: i64 = (half >> (60 - i % 16 * 4)) & 15;
+            o.push((if digit < 10 { digit + 48 } else { digit + 87 }) as u8 as char);
+            i = i + 1;
+        }
+        o
+    }
+}
+
 // ---- Models ----
 
 // A struct that maps to a table, or to some of its columns. See README.md for an example.
@@ -438,6 +504,35 @@ impl Column for Timestamp {
         }
         r
     }
+}
+
+// SQLite and MySQL have no type for it, so there it is text.
+impl Column for Uuid {
+    fn save(&self) -> Value { Value.Uuid(self.high, self.low) }
+    fn load(&self, v: &Value, ok: &mut bool) -> Uuid {
+        let mut r: Uuid = Uuid { high: 0, low: 0 };
+        match v {
+            Value.Uuid(high, low) => { r = Uuid { high: high, low: low }; }
+            Value.Text(s) => { match parse_uuid(view(&s)) { Option.Some(u) => { r = u; } Option.None => { *ok = false; } } }
+            _ => { *ok = false; }
+        }
+        r
+    }
+}
+
+// SQLite has no type for it, so there it is text.
+impl Column for Json {
+    fn save(&self) -> Value { Value.Json(text(view(&self.text))) }
+    fn load(&self, v: &Value, ok: &mut bool) -> Json {
+        let mut r: Json = Json { text: String.new() };
+        match v {
+            Value.Json(s) => { r.text = text(view(&s)); }
+            Value.Text(s) => { r.text = text(view(&s)); }
+            _ => { *ok = false; }
+        }
+        r
+    }
+    fn release(&self) { free_shared(&self.text); }
 }
 
 // Goes through the fields of a model, to save, load or free them or, if none, list its columns.
@@ -667,6 +762,9 @@ impl Sql {
             self.name(view(&c.column));
             self.add(view(&c.test));
             if c.has_value {
+                // Each database has its own idea of when two documents are equal, and MySQL's is that
+                // a document never is equal to a text.
+                match &c.value { Value.Json(_) => set_text(&mut self.refused, join("JSON cannot be compared, in column ", view(&c.column))), _ => {} }
                 if self.is_text_order(c) { set_text(&mut self.refused, join("SQLite cannot tell which decimal is greater, in column ", view(&c.column))); }
                 self.param(&c.value);
             }
@@ -1111,6 +1209,7 @@ pub fn free_value(v: &Value) {
     match v {
         Value.Text(s) => free_shared(&s),
         Value.Bytes(b) => free_shared(&b),
+        Value.Json(s) => free_shared(&s),
         _ => {}
     }
 }
@@ -1204,6 +1303,8 @@ pub fn copy_value(v: &Value) -> Value {
         Value.Int(i) => Value.Int(i),
         Value.Float(x) => Value.Float(x),
         Value.Text(s) => Value.Text(text(view(&s))),
+        Value.Uuid(high, low) => Value.Uuid(high, low),
+        Value.Json(s) => Value.Json(text(view(&s))),
     }
 }
 
@@ -1259,13 +1360,14 @@ pub fn write_str(to: u64, s: &str) {
     while i < b.len() { ptr_write_u8(to + i as u64, b[i]); i = i + 1; }
 }
 
-// A Decimal, Date or Timestamp as text, for a database or client that takes it that way.
-// At most 26 bytes if the value fits.
+// A Decimal, Date, Timestamp or Uuid as text, for a database or client that takes it that way.
+// At most 36 bytes if the value fits.
 pub fn value_text(v: &Value) -> String {
     match v {
         Value.Decimal(units, scale) => { let d: Decimal = Decimal { units: units, scale: scale }; d.to_text() }
         Value.Date(days) => { let d: Date = Date { days: days }; d.to_text() }
         Value.Timestamp(micros) => { let t: Timestamp = Timestamp { micros: micros }; t.to_text() }
+        Value.Uuid(high, low) => { let u: Uuid = Uuid { high: high, low: low }; u.to_text() }
         _ => String.new(),
     }
 }
