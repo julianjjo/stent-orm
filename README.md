@@ -1,138 +1,177 @@
 # stent-orm
 
 [![CI](https://github.com/julianjjo/stent-orm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/julianjjo/stent-orm/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/julianjjo/stent-orm)](https://github.com/julianjjo/stent-orm/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**An ORM in the making for the [Blood](https://github.com/jkindrix/blood) programming language.**
+**An ORM for the [Blood](https://github.com/jkindrix/blood) programming language.** Define your own
+models, and use them on SQLite, MySQL and PostgreSQL with the same code.
 
 Several unrelated languages are called Blood. This project is for `jkindrix/blood`, a research
 systems language with algebraic effects and generational memory safety.
 
-> **Early work.** The ORM in [`stent/`](stent) can insert, find, update and delete your own models
-> on the three databases, and its API can still change. [`prototype/`](prototype) is the experiment
-> it was built on.
+> **Early work.** The first version is [0.1.0](https://github.com/julianjjo/stent-orm/releases/tag/v0.1.0).
+> Until 1.0, a new minor version can change the API; the [changelog](CHANGELOG.md) says what to change in
+> a program. See the [limitations](#limitations) before you depend on it.
 
-## Status
+## Quick start
 
-| | State |
-|---|---|
-| Create a table, insert and query from Blood, on SQLite, MySQL and PostgreSQL | Works, in the prototype |
-| Bound parameters, so values never become part of the SQL text | Works, in the prototype |
-| 64-bit integers, floats, UTF-8 text and optional (`NULL`) columns | Works, in the prototype |
-| Defining your own models and DTOs | Works, in the ORM |
-| One API and the same errors for the three databases | Works, in the ORM |
-| `OR` and `IN` filters, counting, generated ids and inserting many rows at once | Works, in the ORM |
-| Required TLS, with the server's identity checked | Works, in the ORM |
-| Transactions, and rows affected by each change | Works, in the ORM |
-| Transactions that start again after a deadlock, if you ask for it | Works, in the ORM |
-| Connection pool for each process, on MySQL and PostgreSQL | Works, in the ORM |
-| Time limits to connect and for each statement, on MySQL and PostgreSQL | Works, in the ORM |
-| Optional log of slow queries, without their values | Works, in the ORM |
-| Guide and example to connect it to a web framework | [Written](stent/FRAMEWORKS.md) |
-| Memory that does not grow with each query, for processes that run for months | Works, in the ORM |
-| Dates, exact decimals, booleans, binary, UUID and JSON columns | Works, in the ORM |
-| Migrations: changes to the tables, applied once and in order | Works, in the ORM |
-| Relations, such as a user with their orders, without a query for each one | Works, in the ORM |
-| A package you can import | Not possible yet: Blood has no packages, so you copy the files |
+You need Git and Docker. Blood's compiler only runs on Linux x86-64, so everything here runs
+in containers. Blood has no packages: you copy the ORM's files next to your program.
 
-## The ORM
+**1. Get version 0.1.0**, and copy the ORM, the driver of your database and `check_calls.sh`:
+
+```
+git clone --branch v0.1.0 https://github.com/julianjjo/stent-orm.git
+cd stent-orm
+mkdir my-app
+cp stent/stent.blood my-app
+cp stent/stent_sqlite.blood my-app
+cp stent/check_calls.sh my-app
+```
+
+**2. Save this as `my-app/hello.blood`:**
 
 ```blood
-pub fn names_with_score(db: &mut dyn Database, min: f64) -> Result<Vec<UserName>, DbError> {
+mod stent;
+mod stent_sqlite;
+use stent.{Database, DbError, Model, Fields, Query, Value, col, opt, text, all, ge};
+use stent_sqlite.{Sqlite};
+
+pub struct User { pub id: i64, pub name: String, pub score: f64, pub email: Option<String> }
+
+// A model is a struct and one line for each of its columns.
+impl Model for User {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> User {
+        User {
+            id: col(f, "id", &self.id),
+            name: col(f, "name", &self.name),
+            score: col(f, "score", &self.score),
+            email: opt(f, "email", &self.email), // can be NULL
+        }
+    }
+}
+
+fn run(db: &mut dyn Database) -> Result<i64, DbError> {
+    let none: Vec<Value> = Vec.new();
+    match db.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL NOT NULL, email TEXT)", &none) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { return Result.Err(e); }
+    }
+    let ana: User = User { id: 1, name: text("Ana"), score: 9.5, email: Option.None };
+    match stent.insert(db, &ana) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { return Result.Err(e); }
+    }
     let mut q: Query = all();
-    q.filter(ge("score", &min)).order_by("name").limit(10);
-    let names: Result<Vec<UserName>, DbError> = stent.find(db, &q);
+    q.filter(ge("score", &5.0)).order_by("name").limit(10);
+    let found: Result<Vec<User>, DbError> = stent.find(db, &q);
     q.clear();
-    names
+    match found {
+        Result.Ok(users) => {
+            for u in &users { println_str(u.name.as_str()); }
+            Result.Ok(users.len() as i64)
+        }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn main() -> i32 {
+    let mut db: Sqlite = stent_sqlite.new();
+    let opened: Result<i64, DbError> = db.open(":memory:");
+    let done: Result<i64, DbError> = match opened {
+        Result.Ok(_) => run(&mut db as &mut dyn Database),
+        Result.Err(e) => Result.Err(e),
+    };
+    let code: i32 = match done {
+        Result.Ok(_) => 0,
+        Result.Err(_) => { println_str(db.message().as_str()); 1 }
+    };
+    db.close();
+    code
 }
 ```
 
-`UserName` is a struct of the application, and the same function runs on the three databases. See
-[how to define models and use them](stent/README.md) and the [example](example).
+Errors are matched by hand because `?` does not propagate them in this version of the compiler.
 
-## Try the prototype
-
-You need Git and Docker with Compose. Blood's compiler binary only runs on Linux x86-64, so
-everything runs in containers, and the first build downloads the compiler and the database
-clients.
+**3. Build it and run it.** The image has the compiler and the clients of the three databases:
 
 ```
-git clone https://github.com/julianjjo/stent-orm.git
-cd stent-orm
+docker build -t stent-blood prototype
+docker run --rm -v "${PWD}/my-app:/my-app" -w /my-app stent-blood bash -c "bash check_calls.sh hello.blood && /opt/blood/blood build --no-parallel hello.blood && ./build/debug/hello"
 ```
 
-**SQLite**
+The last line that it prints is `Ana`. The compiler also prints many lines about debug info, which do no harm.
 
-```
-docker build -t stent-proto prototype
-docker run --rm stent-proto
-```
+> **Run `check_calls.sh` before each build, and build with `--no-parallel`.** The compiler can mix up two
+> calls without a warning, and a program then reads a text as a number. `check_calls.sh` finds them.
 
-It prints the rows it read back, then two errors caused on purpose:
+## What it does
 
-```
-2
-1 | Ana Muñoz 🩸 | 9.5 | ana@example.com
-9007199254740993 | x'); DROP TABLE users;-- | 7.25 | NULL
-expected error 19: UNIQUE constraint failed: users.id
-expected error 1: near "SELEC": syntax error
-PASS
-```
+| | |
+|---|---|
+| **Models** | Any struct, also with only part of the columns of a table |
+| **Columns** | Integers, floating point, booleans, text, binary, dates, exact decimals, UUID and JSON, all of them optional (`NULL`) if you want |
+| **Queries** | Find, insert, update and delete, with AND, `OR` and `IN`, order and limit, counting, generated ids and many rows in one insert. Values never become part of the SQL text |
+| **[Relations](stent/README.md#relations)** | Rows of other tables inside a model, such as a user with their orders, without a query for each one |
+| **[Transactions](stent/README.md#transactions)** | They can start again after a deadlock, if you ask for it |
+| **[Migrations](stent/README.md#migrations)** | Changes to the tables, applied once and in order |
+| **[Connection pool](stent/README.md#connection-pool)** | One for each process, on MySQL and PostgreSQL |
+| **[TLS](stent/README.md#encrypted-connections)** | You can require it, with the server's identity checked |
+| **[Time limits](stent/README.md#time-limits)** | To connect and for each statement, on MySQL and PostgreSQL |
+| **[Errors](stent/README.md#errors)** | The same ones on the three databases |
+| **[Log of slow queries](stent/README.md#slow-queries)** | Optional, and without their values |
+| **[Memory](stent/README.md#memory)** | Does not grow with each query, for processes that run for months |
 
-`PASS` means that the output was the expected one and that the database's own command-line client
-read the same data.
+## Documentation
 
-**MySQL and PostgreSQL**
-
-These start throwaway servers, and the last command removes them:
-
-```
-docker compose -f prototype/compose.yml run --build --rm check
-docker compose -f prototype/compose.yml run --build --rm check-postgres
-docker compose -f prototype/compose.yml down
-```
-
-## What the prototype's code looks like
-
-From [`prototype/sqlite.blood`](prototype/sqlite.blood), where `insert` and `select_min_score` are
-written by hand for `User`. The ORM does that part for you:
-
-```blood
-let u1: User = User { id: 1, name: text("Ana Muñoz 🩸"), score: 9.5, email: Option.Some(text("ana@example.com")) };
-match insert(db, &u1) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
-```
-
-```blood
-let users: Vec<User> = match select_min_score(db, 5.0) {
-    Result.Ok(v) => v,
-    Result.Err(e) => { return Result.Err(e); }
-};
-print_users(&users);
-```
-
-Errors are matched by hand because `?` does not propagate them in the compiler version used here.
+- [How to use the ORM](stent/README.md): models, column types, queries and everything above.
+- [How to connect it to a framework](stent/FRAMEWORKS.md), with a whole example. We know of no web framework
+  for this Blood, so there is no ready-made integration.
+- [Changelog](CHANGELOG.md): what is in each version. `stent.VERSION` says which one your files are.
+- [`example/`](example): a shop on the three databases, migrations, relations, a pool, one-time codes and a
+  small web server.
 
 ## How it works
 
-Each program calls the database's C client library (`libsqlite3`, `libmysqlclient` or `libpq`)
-directly through Blood's foreign function interface, with no C code in between.
+Your code receives a `&mut dyn Database` and never names a database, so the same function runs on the three.
+The `map` of a model says which columns it has, and the same lines write a row and read it back. Each driver
+turns that into the SQL of its database, and calls its C client library (`libsqlite3`, `libmysqlclient` or
+`libpq`) directly through Blood's foreign function interface, with no C code in between.
 
-| File in [`prototype/`](prototype) | Purpose |
+| File in [`stent/`](stent) | Purpose |
 |---|---|
-| `sqlite.blood`, `mysql.blood`, `postgres.blood` | The same demo for each database |
-| `common.blood` | The `User` model and shared helpers |
-| `check.sh`, `check_mysql.sh`, `check_postgres.sh` | Build and run a demo, then verify its result |
-| `Dockerfile`, `compose.yml` | The compiler at a pinned commit, and the database servers |
+| `stent.blood` | Models, column types, queries, relations and transactions |
+| `stent_sqlite.blood`, `stent_mysql.blood`, `stent_postgres.blood` | The drivers. Copy the ones that you use |
+| `stent_pool.blood` | Connection pool |
+| `stent_migrate.blood` | Migrations |
+| `stent_retry.blood` | Transactions that start again after a conflict |
+| `stent_log.blood` | Log of slow and failed queries |
+| `check_calls.sh` | Finds the calls that the compiler would mix up |
 
-The [prototype notes](prototype/README.md) cover the tested versions, how the three databases
-differ, the compiler bugs found along the way and what they mean for the ORM's design.
+[`prototype/`](prototype) is the experiment that the ORM was built on, and its `Dockerfile` is still the one
+that has the compiler. Its [notes](prototype/README.md) cover the compiler bugs found along the way.
+
+## Tests
+
+They need Docker with Compose. They run the ORM and the examples against throwaway servers, and the last
+command removes them:
+
+```
+docker compose -f stent/compose.yml run --build --rm test
+docker compose -f stent/compose.yml down -v
+```
 
 ## Limitations
 
-- **Not for production.** This is a prototype, and Blood itself is a pre-release research compiler.
+- **Blood is a pre-release research compiler**, so think twice before using this in production. Some
+  mistakes compile and only fail when the program runs:
+  [what Blood does not allow](stent/README.md#what-blood-does-not-allow) lists the ones we found.
 - **Linux x86-64 only**, because of the compiler. On Windows, use Docker or WSL.
-- **You configure the linking.** Blood cannot declare which C libraries a program needs. The
-  [`Dockerfile`](prototype/Dockerfile) shows how the prototype does it.
+- **You copy the files and configure the linking.** Blood has no packages, and cannot declare which C
+  libraries a program needs. The [`Dockerfile`](prototype/Dockerfile) shows how to link them.
+- **Nothing of the ORM can be shared between threads.** Use several processes.
 
 ## Contributing
 
