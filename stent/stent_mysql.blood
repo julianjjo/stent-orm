@@ -58,6 +58,7 @@ const TYPE_NULL: i32 = 6;
 const TYPE_LONGLONG: i32 = 8;
 const TYPE_DATE: i32 = 10;
 const TYPE_DATETIME: i32 = 12;
+const TYPE_JSON: i32 = 245;
 const TYPE_NEWDECIMAL: i32 = 246;
 const TYPE_BLOB: i32 = 252;
 const TYPE_STRING: i32 = 254;
@@ -76,8 +77,8 @@ const FIELD_TYPE: u64 = 112;
 
 // After the n MYSQL_BINDs comes one cell per bind. For a parameter it is the value, unless it is
 // text or bytes. For a result: 8-byte value, 8-byte length, is_null byte, error byte, two bytes
-// of padding, and the 4-byte type of the column.
-const CELL_SIZE: u64 = 32;
+// of padding, and the 4-byte type of the column. A parameter needs the most: 36 bytes for a Uuid.
+const CELL_SIZE: u64 = 40;
 const CELL_IS_NULL: u64 = 16;
 const CELL_ERROR: u64 = 17;
 const CELL_TYPE: u64 = 20;
@@ -122,6 +123,7 @@ fn bind_value(b: &Binds, i: u64, v: &Value, free: u64) {
         Value.Int(n) => { ptr_write_i64(cell, n); set_bind(b, i, TYPE_LONGLONG, cell, 8); }
         Value.Float(x) => { ptr_write_f64(cell, x); set_bind(b, i, TYPE_DOUBLE, cell, 8); }
         Value.Text(s) => set_bind(b, i, TYPE_STRING, addr_of(str_ptr(view(&s))), s.len() as u64),
+        Value.Json(s) => set_bind(b, i, TYPE_STRING, addr_of(str_ptr(view(&s))), s.len() as u64),
         // MySQL converts it to the type of the column, and only once per statement.
         _ => bind_text(b, i, TYPE_STRING, v),
     }
@@ -152,7 +154,7 @@ fn read_as(column: i32, charset: i32) -> i32 {
     if column == 1 || column == 2 || column == 3 || column == 8 || column == 9 || column == 13 { return TYPE_LONGLONG; }
     if column == 4 || column == 5 { return TYPE_DOUBLE; } // FLOAT, DOUBLE
     if column == 7 { return TYPE_DATETIME; } // TIMESTAMP
-    if column == TYPE_NEWDECIMAL || column == TYPE_DATE || column == TYPE_DATETIME { return column; }
+    if column == TYPE_JSON || column == TYPE_NEWDECIMAL || column == TYPE_DATE || column == TYPE_DATETIME { return column; }
     // BLOB (also TEXT), VAR_STRING, STRING
     if column >= 252 && column <= 254 { return if charset == BINARY_CHARSET { TYPE_BLOB } else { TYPE_STRING }; }
     0
@@ -441,6 +443,7 @@ fn read_long(st: *mut u8, i: u64, n: u64, kind: i32, v: &mut Value) -> bool {
 fn from_bytes(p: *const u8, n: usize, kind: i32) -> Value {
     if kind == TYPE_BLOB { return Value.Bytes(read_bytes(p, n)); }
     let mut s: String = copy_str(p, n);
+    if kind == TYPE_JSON { return Value.Json(s); }
     let v: Value = if kind == TYPE_NEWDECIMAL {
         match parse_decimal(view(&s)) { Option.Some(d) => Value.Decimal(d.units, d.scale), Option.None => Value.Null }
     } else if kind == TYPE_DATE {

@@ -136,6 +136,7 @@ impl Sqlite {
                 Value.Int(n) => Sq.sqlite3_bind_int64(st, i, n),
                 Value.Float(x) => Sq.sqlite3_bind_double(st, i, x),
                 Value.Text(s) => bind_text(st, i, view(&s)),
+                Value.Json(s) => bind_text(st, i, view(&s)),
                 _ => { let s: String = value_text(v); let r: i32 = bind_text(st, i, view(&s)); free_buffer(&s); r }
             };
             if rc != SQLITE_OK {

@@ -257,3 +257,51 @@ fn a_value_of_another_type_is_not_converted() {
     assert(!loads(&t, &two) && !loads(&t, &word));
     assert(!loads(&b, &word));
 }
+
+fn uuid_text(s: &str) -> String { match parse_uuid(s) { Option.Some(u) => u.to_text(), Option.None => text("none") } }
+
+#[test]
+fn a_uuid_is_its_36_characters_or_none() {
+    assert_eq_str(uuid_text("0190163d-8694-739b-aea5-966c26f8ad91").as_str(), "0190163d-8694-739b-aea5-966c26f8ad91");
+    assert_eq_str(uuid_text("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF").as_str(), "ffffffff-ffff-ffff-ffff-ffffffffffff");
+    assert_eq_str(uuid_text("").as_str(), "none");
+    assert_eq_str(uuid_text("0190163d8694739baea5966c26f8ad91").as_str(), "none");
+    assert_eq_str(uuid_text("0190163d-8694-739b-aea5-966c26f8ad9g").as_str(), "none");
+    assert_eq_str(uuid_text("0190163d-8694-739b-aea50966c26f8ad91").as_str(), "none");
+    assert_eq_str(uuid_text("0190163d-8694-739b-aea5-966c26f8ad91 ").as_str(), "none");
+}
+
+#[test]
+fn new_uuids_are_version_4_and_different() {
+    let mut i: i32 = 0;
+    let mut high: i64 = 0;
+    let mut low: i64 = 0;
+    while i < 1000 {
+        let u: Uuid = new_uuid();
+        let t: String = u.to_text();
+        let b: &[u8] = t.as_bytes();
+        assert_eq_int(b[14] as i32, 52);
+        // 8, 9, a or b.
+        let c: i32 = b[19] as i32;
+        assert(c == 56 || c == 57 || c == 97 || c == 98);
+        assert(u.high != high && u.low != low);
+        high = u.high;
+        low = u.low;
+        i = i + 1;
+    }
+}
+
+#[test]
+fn a_uuid_or_json_is_not_read_from_another_type() {
+    let mut ok: bool = true;
+    let u: Uuid = Uuid { high: 0, low: 0 };
+    u.load(&Value.Text(text("no")), &mut ok);
+    assert(!ok);
+    ok = true;
+    u.load(&Value.Int(1), &mut ok);
+    assert(!ok);
+    ok = true;
+    let j: Json = Json { text: String.new() };
+    j.load(&Value.Int(1), &mut ok);
+    assert(!ok);
+}
