@@ -531,10 +531,13 @@ make it in `load` with `stent.text` or `stent.copy_bytes`, and implement `releas
 
 ## Using it
 
-Blood has no packages: copy `stent.blood`, the driver you need and, if you use them,
-`stent_pool.blood` and `stent_migrate.blood` next to your program, and link
+Blood has no packages: copy `stent.blood`, `check_calls.sh`, the driver you need and, if you use them,
+`stent_pool.blood`, `stent_migrate.blood`, `stent_retry.blood` and `stent_log.blood` next to your program, and link
 the client library as [`prototype/Dockerfile`](../prototype/Dockerfile) does. Build with
 `blood build --no-parallel`, and run `bash check_calls.sh main.blood` first: see below.
+
+Copy all the files from the same version, and keep them as they are, so that you can replace them with the
+next one. `stent.VERSION` says which one you have, and [`CHANGELOG.md`](../CHANGELOG.md) what changed.
 
 ## Tests
 
