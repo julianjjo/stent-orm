@@ -1,6 +1,9 @@
 // The ORM. It knows nothing about any particular model or database: a model is any struct that
 // implements Model, and a database is anything that implements Database.
 
+// The version that these files are, all of them. CHANGELOG.md says what is in each one.
+pub const VERSION: &str = "0.1.0";
+
 // The type parameters of this file, first of all. Blood numbers the names of each file in the order that
 // it finds them, and in a generic function it hides the function whose number, in another list, is
 // that of the type parameter (E0801). The first numbers are those of Blood's own types.

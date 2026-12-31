@@ -80,6 +80,7 @@ fn sell(db: &mut dyn Database, sku: &String) {
 
 fn main() -> i32 {
     let which: &str = args_get(1);
+    if which == "version" { println_str(stent.VERSION); return 0; }
     if which == "sqlite" {
         let mut db: Sqlite = stent_sqlite.new();
         let r: Result<i64, DbError> = db.open(":memory:");
@@ -101,6 +102,6 @@ fn main() -> i32 {
         db.close();
         return 0;
     }
-    println_str("usage: main sqlite|mysql|postgres");
+    println_str("usage: main sqlite|mysql|postgres|version");
     1
 }

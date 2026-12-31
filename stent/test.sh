@@ -24,6 +24,7 @@ build() {
     if grep -A5 '^warning\[' "$1.log"; then echo "FAILED: type errors in a module"; exit 1; fi
 }
 build main
+[ "$(./build/debug/main version)" = "$(sed -n 's/^## \([0-9.]*\).*/\1/p' /repo/CHANGELOG.md | head -1)" ] || { echo "FAILED: stent.VERSION is not the newest one in CHANGELOG.md"; exit 1; }
 build otp_race
 build pooled
 build migrate
