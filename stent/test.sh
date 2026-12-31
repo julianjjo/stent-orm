@@ -50,6 +50,9 @@ done
 for db in mysql postgres; do
     [ "$(./build/debug/pooled $db)" = "1000 requests, lamps sold: 1" ] || { echo "FAILED pool on $db"; exit 1; }
     echo "ok     pool on $db"
+    ./build/debug/pooled $db log 2>log.txt >/dev/null
+    [ "$(grep -c ' ms: UPDATE .products. SET .stock. = ' log.txt)" = 1000 ] || { head log.txt; echo "FAILED log on $db"; exit 1; }
+    echo "ok     log on $db"
 done
 # Not at the same time as the unit tests, which use the same table for their own migrations.
 wait $unit_pid

@@ -1,0 +1,73 @@
+// Tests of stent_log.blood, on SQLite. Run by prototype/unit.sh, which appends them to it.
+mod contract;
+mod stent_sqlite;
+use stent_sqlite.{Sqlite};
+use stent.{text};
+
+// What was logged. A function cannot capture variables, so it goes to a static, as in a real logger.
+static mut LINES: u64 = 0;
+fn lines() -> &mut String {
+    if @unsafe { LINES } == 0 { @unsafe { LINES = stent.c_alloc(24); } }
+    let a: usize = @unsafe { LINES } as usize;
+    let p: *mut String = @unsafe { a as *mut String };
+    @unsafe { p as &mut String }
+}
+fn write(e: &Entry) {
+    lines().push_str(e.sql);
+    lines().push_str(" ");
+    lines().push_str(i64_to_string(e.params as i64));
+    match &e.error { Option.Some(d) => { lines().push_str(" "); lines().push_str(contract.error_name(d)); } Option.None => {} }
+    lines().push_str("\n");
+    assert(e.micros >= 0);
+}
+fn ignore(e: &Entry) {}
+
+fn memory() -> Sqlite {
+    let mut db: Sqlite = stent_sqlite.new();
+    match db.open(":memory:") { Result.Ok(_) => {} Result.Err(_) => panic("could not open :memory:") }
+    db
+}
+
+#[test]
+fn it_is_a_database_like_any_other() {
+    let mut db: Sqlite = memory();
+    let mut log: Logged = new(&mut db as &mut dyn Database, 0, ignore);
+    contract.run(&mut log as &mut dyn Database);
+}
+
+fn insert(db: &mut dyn Database, secret: &String) -> Result<i64, DbError> {
+    let mut params: Vec<Value> = Vec.new();
+    params.push(Value.Text(text(secret.as_str())));
+    db.execute("INSERT INTO t VALUES (?)", &params)
+}
+
+#[test]
+fn it_tells_what_ran_without_the_values() {
+    let mut db: Sqlite = memory();
+    let mut log: Logged = new(&mut db as &mut dyn Database, 0, write);
+    let none: Vec<Value> = Vec.new();
+    match log.execute("CREATE TABLE t(a UNIQUE)", &none) { Result.Ok(_) => {} Result.Err(_) => panic("error") }
+    match stent.transaction(&mut log as &mut dyn Database, &text("hunter2"), insert) { Result.Ok(_) => {} Result.Err(_) => panic("error") }
+    match stent.transaction(&mut log as &mut dyn Database, &text("hunter2"), insert) { Result.Ok(_) => panic("accepted"), Result.Err(_) => {} }
+    match log.query("SELECT a FROM t", &none) { Result.Ok(v) => assert_eq_usize(v.len(), 1), Result.Err(_) => panic("error") }
+    match log.query("SELEC 1", &none) { Result.Ok(_) => panic("accepted"), Result.Err(_) => {} }
+    // The application still gets the text of the error.
+    assert(log.message().len() > 0);
+    assert_eq_str(lines().as_str(), "CREATE TABLE t(a UNIQUE) 0\nBEGIN 0\nINSERT INTO t VALUES (?) 1\nCOMMIT 0\nBEGIN 0\nINSERT INTO t VALUES (?) 1 duplicate\nROLLBACK 0\nSELECT a FROM t 0\nSELEC 1 0 other\n");
+}
+
+#[test]
+fn only_what_is_slow_or_fails() {
+    let mut db: Sqlite = memory();
+    let mut log: Logged = new(&mut db as &mut dyn Database, 50, write);
+    let none: Vec<Value> = Vec.new();
+    match log.query("SELECT 1", &none) { Result.Ok(_) => {} Result.Err(_) => panic("error") }
+    assert_eq_str(lines().as_str(), "");
+    match log.query("SELEC 1", &none) { Result.Ok(_) => panic("accepted"), Result.Err(_) => {} }
+    let slow: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000000) SELECT MAX(i) FROM n";
+    match log.query(slow, &none) { Result.Ok(_) => {} Result.Err(_) => panic("error") }
+    let mut want: String = text("SELEC 1 0 other\n");
+    want.push_str(slow);
+    want.push_str(" 0\n");
+    assert_eq_str(lines().as_str(), want.as_str());
+}

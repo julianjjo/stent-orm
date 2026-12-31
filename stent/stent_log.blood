@@ -1,0 +1,71 @@
+// Tells the application which statements are slow or fail, on any database. It is a Database around
+// another one, so nothing else changes.
+
+mod stent;
+use stent.{Database, DbError, Dialect, Step, Value, ticks};
+
+// What is known of a statement. It never has the values of the parameters nor the text of the error,
+// which can be passwords, tokens or personal data. The SQL that stent writes has no values either,
+// but SQL of your own has whatever you wrote in it.
+pub struct Entry {
+    pub sql: &str, // only until the function that gets the entry returns
+    pub params: usize, // how many
+    pub micros: i64,
+    pub error: Option<DbError>,
+}
+
+pub struct Logged { db: &mut dyn Database, slow: i64, write: fn(&Entry) }
+
+// write is called after each statement that fails or takes at least slow_ms milliseconds, with 0 for
+// all of them. It decides where it goes, and must not use the database.
+pub fn new(db: &mut dyn Database, slow_ms: i64, write: fn(&Entry)) -> Logged {
+    Logged { db: db, slow: slow_ms * 1000, write: write }
+}
+
+impl Logged {
+    fn note(&mut self, sql: &str, params: usize, start: i64, error: Option<DbError>) {
+        let micros: i64 = ticks() - start;
+        let failed: bool = match &error { Option.Some(_) => true, Option.None => false };
+        if micros < self.slow && !failed { return; }
+        let e: Entry = Entry { sql: sql, params: params, micros: micros, error: error };
+        let write: fn(&Entry) = self.write;
+        write(&e);
+    }
+}
+
+fn error_of(r: &Result<i64, DbError>) -> Option<DbError> {
+    match r { Result.Ok(_) => Option.None, Result.Err(e) => Option.Some(e) }
+}
+
+// Blood compiles self.db.execute(...) and calls nothing, so self.db goes to a variable first.
+impl Database for Logged {
+    fn dialect(&self) -> Dialect { let db: &mut dyn Database = self.db; db.dialect() }
+    fn message(&mut self) -> &mut String { let db: &mut dyn Database = self.db; db.message() }
+
+    fn execute(&mut self, sql: &str, params: &Vec<Value>) -> Result<i64, DbError> {
+        let start: i64 = ticks();
+        let db: &mut dyn Database = self.db;
+        let r: Result<i64, DbError> = db.execute(sql, params);
+        self.note(sql, params.len(), start, error_of(&r));
+        r
+    }
+
+    fn query(&mut self, sql: &str, params: &Vec<Value>) -> Result<Vec<Vec<Value>>, DbError> {
+        let start: i64 = ticks();
+        let db: &mut dyn Database = self.db;
+        let r: Result<Vec<Vec<Value>>, DbError> = db.query(sql, params);
+        let error: Option<DbError> = match &r { Result.Ok(_) => Option.None, Result.Err(e) => Option.Some(e) };
+        self.note(sql, params.len(), start, error);
+        r
+    }
+
+    // A COMMIT can be the slow one.
+    fn transaction(&mut self, step: Step) -> Result<i64, DbError> {
+        let sql: &str = match step { Step.Begin => "BEGIN", Step.Commit => "COMMIT", Step.Rollback => "ROLLBACK" };
+        let start: i64 = ticks();
+        let db: &mut dyn Database = self.db;
+        let r: Result<i64, DbError> = db.transaction(step);
+        self.note(sql, 0, start, error_of(&r));
+        r
+    }
+}
