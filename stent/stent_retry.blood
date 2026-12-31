@@ -1,0 +1,66 @@
+// Runs a transaction again when another one got in its way, on any database.
+
+mod stent;
+use stent.{Database, DbError, Step, enter, leave, undo, now, c_alloc, release, as_ptr};
+
+bridge "C" Clock { fn nanosleep(time: *mut u8, left: *mut u8) -> i32; }
+
+// Like stent.transaction, but after a Conflict it starts again, up to `attempts` times in all.
+//
+// work runs from the beginning each time, so it must do nothing that a rollback does not undo, such
+// as sending an email. No other error is tried again: after a lost connection, a COMMIT may have
+// been done, and doing it again would do everything twice.
+pub fn transaction<I, T>(db: &mut dyn Database, attempts: i64, input: &I,
+        work: fn(&mut dyn Database, &I) -> Result<T, DbError>) -> Result<T, DbError> {
+    // It does not call stent.transaction because Blood compiles a generic function that calls
+    // another one, but crashes.
+    let mut tried: i64 = 1;
+    loop {
+        let mut why: DbError = DbError.Other;
+        let begun: Result<i64, DbError> = db.transaction(Step.Begin);
+        match begun {
+            Result.Ok(_) => {
+                enter();
+                let r: Result<T, DbError> = work(db, input);
+                leave();
+                match r {
+                    Result.Ok(v) => {
+                        let saved: Result<i64, DbError> = db.transaction(Step.Commit);
+                        match saved {
+                            Result.Ok(_) => { return Result.Ok(v); }
+                            Result.Err(e) => { why = e; }
+                        }
+                    }
+                    Result.Err(e) => { why = e; }
+                }
+                undo(db);
+            }
+            Result.Err(e) => { why = e; }
+        }
+        if tried >= attempts || !is_conflict(&why) { return Result.Err(why); }
+        sleep(pause(tried, now().micros));
+        tried = tried + 1;
+    }
+    Result.Err(DbError.Other)
+}
+
+fn is_conflict(e: &DbError) -> bool { match e { DbError.Conflict => true, _ => false } }
+
+// Microseconds to wait: up to 20 ms after the first attempt, and twice as much after each one, up
+// to 1.28 s. At least half of it, and the rest by chance, so that two transactions that collided
+// do not start again at the same time and collide again.
+fn pause(tried: i64, chance: i64) -> i64 {
+    let mut half: i64 = 10000;
+    let mut i: i64 = 1;
+    while i < tried && i < 7 { half = half * 2; i = i + 1; }
+    half + chance % half
+}
+
+fn sleep(micros: i64) {
+    let time: u64 = c_alloc(16);
+    if time == 0 { return; }
+    ptr_write_i64(time, micros / 1000000);
+    ptr_write_i64(time + 8, micros % 1000000 * 1000);
+    Clock.nanosleep(as_ptr(time), as_ptr(0));
+    release(time);
+}

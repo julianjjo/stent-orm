@@ -1,0 +1,79 @@
+// One of two people that book the same two seats at the same time, in opposite order, so that the
+// database has to stop one of them. Run by retry_race.sh.
+//
+//     retry_race mysql|postgres setup|1|2
+
+mod stent;
+mod stent_retry;
+mod stent_mysql;
+mod stent_postgres;
+use stent.{Database, DbError, Model, Fields, Query, Value, col, all, eq};
+use stent_mysql.{Mysql};
+use stent_postgres.{Postgres};
+
+bridge "C" Os { fn usleep(us: u32) -> i32; }
+
+struct Seat { id: i64, person: i64 }
+impl Model for Seat {
+    fn table(&self) -> &str { "seats" }
+    fn map(&self, f: &mut Fields) -> Seat { Seat { id: col(f, "id", &self.id), person: col(f, "person", &self.person) } }
+}
+
+fn take(db: &mut dyn Database, id: i64, person: i64) -> Result<i64, DbError> {
+    let seat: Seat = Seat { id: id, person: person };
+    let mut q: Query = all();
+    q.filter(eq("id", &id));
+    let r: Result<i64, DbError> = stent.update(db, &seat, &q);
+    q.clear();
+    r
+}
+
+fn book(db: &mut dyn Database, person: &i64) -> Result<i64, DbError> {
+    println_str("try");
+    match take(db, *person, *person) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    // Until the other one has its first seat.
+    Os.usleep(500000);
+    take(db, 3 - *person, *person)
+}
+
+fn setup(db: &mut dyn Database, _none: &i64) -> Result<i64, DbError> {
+    let none: Vec<Value> = Vec.new();
+    match db.execute("DELETE FROM seats", &none) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    let one: Seat = Seat { id: 1, person: 0 };
+    let two: Seat = Seat { id: 2, person: 0 };
+    match stent.insert(db, &one) { Result.Ok(_) => {} Result.Err(e) => { return Result.Err(e); } }
+    stent.insert(db, &two)
+}
+
+fn go(db: &mut dyn Database, opened: Result<i64, DbError>) {
+    let mut r: Result<i64, DbError> = opened;
+    match &r {
+        Result.Err(_) => {}
+        Result.Ok(_) => {
+            if args_get(2) == "setup" {
+                let none: Vec<Value> = Vec.new();
+                r = db.execute("CREATE TABLE IF NOT EXISTS seats(id BIGINT PRIMARY KEY, person BIGINT NOT NULL)", &none);
+                match &r { Result.Ok(_) => { r = stent.transaction(db, &0i64, setup); } Result.Err(_) => {} }
+            } else {
+                let person: i64 = if args_get(2) == "1" { 1 } else { 2 };
+                r = stent_retry.transaction(db, 5, &person, book);
+            }
+        }
+    }
+    match r { Result.Ok(_) => println_str("done"), Result.Err(_) => println_str(db.message().as_str()) }
+}
+
+fn main() -> i32 {
+    if args_get(1) == "mysql" {
+        let mut db: Mysql = stent_mysql.new();
+        let r: Result<i64, DbError> = db.connect("mysql", 3306, "stent", "stent", "stent");
+        go(&mut db as &mut dyn Database, r);
+        db.close();
+    } else {
+        let mut db: Postgres = stent_postgres.new();
+        let r: Result<i64, DbError> = db.connect("");
+        go(&mut db as &mut dyn Database, r);
+        db.close();
+    }
+    0
+}

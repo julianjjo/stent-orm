@@ -176,6 +176,27 @@ An error can end the transaction before `pay` does, such as a deadlock in MySQL 
 PostgreSQL. If `pay` hides it and returns `Ok`, the result is still an error and nothing is saved.
 Transactions do not nest. `CREATE TABLE` and the like commit the transaction in MySQL.
 
+### Trying again after a conflict
+
+When two transactions block each other, the database undoes one of them, with `Conflict`. It is
+normal with several users, and the answer is to do the whole transaction again. `stent_retry.blood`
+does it:
+
+```blood
+let paid: Result<i64, DbError> = stent_retry.transaction(db, 3, &order, pay); // 3 attempts at most
+```
+
+**`pay` can run several times**, so it must only do what a rollback undoes. Send the email after it
+returns `Ok`, not inside. That is why `stent.transaction` never tries again by itself.
+
+- Only `Conflict` is tried again: a deadlock, a lock that took too long, or two serializable
+  transactions that cannot both be done. In all of them the database kept nothing.
+- `Connection` is not, because a `COMMIT` that was cut may have been done, and `pay` would be done
+  twice. Neither is `Timeout`: what was too slow once would most likely be too slow again.
+- It waits between attempts, from 10 ms up to about a second. If the conflict was a lock that took
+  too long, each attempt can also wait for the whole limit.
+- If all of them fail, the result is the last `Conflict`.
+
 ### Doing something only once
 
 [`example/otp.blood`](../example/otp.blood) accepts a one-time code once, however many requests

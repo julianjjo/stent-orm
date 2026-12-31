@@ -7,7 +7,7 @@ set -euo pipefail
 work() { local d; d=$(mktemp -d); cp /repo/stent/* /repo/example/* /repo/prototype/unit.sh "$d"; echo "$d"; }
 
 units=$(work)
-(cd "$units" && bash unit.sh shop_test stent_test stent_sqlite_test stent_mysql_test stent_postgres_test stent_pool_test stent_migrate_test) >"$units/out.txt" 2>&1 &
+(cd "$units" && bash unit.sh $(basename -s .blood ./*_test.blood)) >"$units/out.txt" 2>&1 &
 unit_pid=$!
 # If an example fails first, do not leave without the result of the unit tests.
 trap 'code=$?; wait $unit_pid || code=1; cat "$units/out.txt"; exit $code' EXIT
@@ -26,6 +26,7 @@ build main
 build otp_race
 build pooled
 build migrate
+build retry_race
 
 cat >want.txt <<'OUT'
 0 row(s)
@@ -53,3 +54,4 @@ done
 # Not at the same time as the unit tests, which use the same table for their own migrations.
 wait $unit_pid
 for db in sqlite mysql postgres; do bash migrate_race.sh $db; done
+for db in mysql postgres; do bash retry_race.sh $db; done

@@ -101,6 +101,7 @@ fn sqlstates_become_common_errors() {
     assert_eq_str(contract.error_name(common_error("23505")), "duplicate");
     assert_eq_str(contract.error_name(common_error("23503")), "constraint");
     assert_eq_str(contract.error_name(common_error("40P01")), "conflict");
+    assert_eq_str(contract.error_name(common_error("40003")), "connection");
     assert_eq_str(contract.error_name(common_error("08006")), "connection");
     assert_eq_str(contract.error_name(common_error("08P01")), "other");
     assert_eq_str(contract.error_name(common_error("42P01")), "other");
