@@ -518,6 +518,8 @@ Application code receives `db: &mut dyn Database` and never names a database. `D
 with five methods: `dialect`, `execute`, `query`, `transaction` and `message`. Implement it to plug the ORM into a
 framework, or fake the database in a test.
 
+[How to connect it to a framework](FRAMEWORKS.md) has the steps, with a whole example.
+
 [`example/`](../example) shows it: `shop.blood` is the application, `main.blood` runs it on the
 three databases, and `shop_test.blood` tests it with none.
 
@@ -560,9 +562,6 @@ Found with the compiler pinned in the Dockerfile:
   methods of a `dyn Database`, and the build fails in `llc`. `--no-parallel` avoids it.
 - **Calling a method of a `&mut dyn Database` that is in a struct.** It compiles and does nothing. Put
   it in a variable first: `let db: &mut dyn Database = self.db;`.
-- **Passing a function that is defined further down in the file**, to `transaction`, `pool.run` or
-  `stent_log.new`. It compiles, and crashes when it is called: Blood passes it no arguments. Define it
-  before the function that passes it.
 - **Calling the methods of a generic type from another generic function.** The build fails in `llc`,
   so whatever uses a `Pool` names its driver.
 - **Calling a generic function from another one**, if it does anything that depends on the type. It

@@ -29,6 +29,7 @@ build pooled
 build migrate
 build retry_race
 build orders
+build web
 
 cat >want.txt <<'OUT'
 0 row(s)
@@ -72,3 +73,4 @@ done
 wait $unit_pid
 for db in sqlite mysql postgres; do bash migrate_race.sh $db; done
 for db in mysql postgres; do bash retry_race.sh $db; done
+bash web.sh

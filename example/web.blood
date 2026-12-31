@@ -1,0 +1,173 @@
+// The shop behind HTTP, on PostgreSQL, to show where the ORM goes in a server or framework. The
+// second half stands in for the framework: it attends to one request at a time and only reads the
+// first line, so it is not a server for real use.
+//
+//     web <port> <requests to attend to before it ends>
+
+mod stent;
+mod stent_pool;
+mod stent_log;
+mod stent_postgres;
+mod models;
+mod shop;
+use stent.{Database, DbError, Query, text, all, eq};
+use stent_pool.{Pool};
+use stent_log.{Logged, Entry};
+use stent_postgres.{Postgres};
+use models.{Product};
+
+// ---- The application ----
+
+struct Request { method: String, action: String, sku: String }
+struct Response { status: i32, body: String }
+
+fn stock(db: &mut dyn Database, r: &Request) -> Result<Response, DbError> {
+    let mut q: Query = all();
+    q.filter(eq("sku", &r.sku));
+    let found: Result<Vec<Product>, DbError> = stent.find(db, &q);
+    q.clear();
+    match found {
+        Result.Ok(v) => {
+            let mut rows: Vec<Product> = v;
+            if rows.len() == 0 { return Result.Ok(Response { status: 404, body: text("no such product") }); }
+            let body: String = text(i64_to_string(rows[0].stock));
+            stent.free_rows(&mut rows);
+            Result.Ok(Response { status: 200, body: body })
+        }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn sell(db: &mut dyn Database, r: &Request) -> Result<Response, DbError> {
+    match shop.sell_last(db, &r.sku) {
+        Result.Ok(sold) => Result.Ok(if sold { Response { status: 200, body: text("sold") } } else { Response { status: 409, body: text("none left") } }),
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+// ---- Between the two: the only part to write for each framework ----
+
+fn open(db: &mut Postgres) -> Result<i64, DbError> { db.connect("") }
+
+fn write(e: &Entry) {
+    eprint_str(i64_to_string(e.micros / 1000));
+    eprint_str(" ms: ");
+    eprintln_str(e.sql);
+}
+
+// What pool.run calls for each request, with a connection of its own.
+fn handle(db: &mut dyn Database, r: &Request) -> Result<Response, DbError> {
+    let mut log: Logged = stent_log.new(db, 200, write);
+    let logged: &mut dyn Database = &mut log as &mut dyn Database;
+    if r.method.as_str() == "GET" && r.action.as_str() == "stock" { return stock(logged, r); }
+    if r.method.as_str() == "POST" && r.action.as_str() == "sell" { return sell(logged, r); }
+    Result.Ok(Response { status: 404, body: text("no such page") })
+}
+
+// The client gets no detail: the text of the error can have data of others.
+fn failed(e: DbError) -> Response {
+    let status: i32 = match e {
+        DbError.Duplicate => 409,
+        DbError.Constraint => 422,
+        DbError.Conflict => 503, // trying again can work
+        DbError.Connection => 503,
+        DbError.Timeout => 504,
+        _ => 500,
+    };
+    Response { status: status, body: text("sorry") }
+}
+
+fn attend(pool: &mut Pool<Postgres>, client: i32) {
+    let r: Request = read_request(client);
+    let done: Result<Response, DbError> = pool.run(&r, handle);
+    match done {
+        Result.Ok(answer) => send(client, &answer),
+        Result.Err(e) => { eprintln_str(pool.message().as_str()); send(client, &failed(e)); }
+    }
+}
+
+fn main() -> i32 {
+    let mut pool: Pool<Postgres> = stent_pool.new(5, stent_postgres.new, open);
+    let server: i32 = serve(number(args_get(1)));
+    let mut left: i32 = number(args_get(2));
+    while left > 0 {
+        let client: i32 = Net.accept(server, stent.as_ptr(0), stent.as_ptr(0));
+        // Gives back the memory of the variables of each request.
+        stent.enter();
+        attend(&mut pool, client);
+        stent.leave();
+        Net.shutdown(client, 2);
+        left = left - 1;
+    }
+    pool.close();
+    0
+}
+
+// ---- What the framework would do ----
+
+bridge "C" Net {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32;
+    fn bind(s: i32, address: *mut u8, len: u32) -> i32;
+    fn listen(s: i32, waiting: i32) -> i32;
+    fn accept(s: i32, address: *mut u8, len: *mut u8) -> i32;
+    fn recv(s: i32, to: *mut u8, n: usize, flags: i32) -> i64;
+    fn send(s: i32, from: *const u8, n: usize, flags: i32) -> i64;
+    fn shutdown(s: i32, how: i32) -> i32;
+}
+
+// Listens on 127.0.0.1.
+fn serve(port: i32) -> i32 {
+    let s: i32 = Net.socket(2, 1, 0);
+    let address: u64 = stent.c_alloc(16);
+    ptr_write_u8(address, 2u8);
+    ptr_write_u8(address + 2, (port / 256) as u8);
+    ptr_write_u8(address + 3, (port % 256) as u8);
+    ptr_write_u8(address + 4, 127u8);
+    ptr_write_u8(address + 7, 1u8);
+    if Net.bind(s, stent.as_ptr(address), 16) != 0 || Net.listen(s, 16) != 0 { panic("could not listen"); }
+    stent.release(address);
+    s
+}
+
+// "POST /sell/LAMP HTTP/1.1"
+fn read_request(client: i32) -> Request {
+    let at: u64 = stent.c_alloc(4096);
+    let n: i64 = Net.recv(client, stent.as_ptr(at), 4096, 0);
+    let r: Request = Request { method: word(at, n, 0), action: word(at, n, 2), sku: word(at, n, 3) };
+    stent.release(at);
+    r
+}
+
+// The words of the first line are between spaces and bars, and what is not there is empty.
+fn word(at: u64, n: i64, which: i32) -> String {
+    let mut o: String = String.new();
+    let mut seen: i32 = 0;
+    let mut i: i64 = 0;
+    while i < n && seen <= which {
+        let c: i32 = ptr_read_u8(at + i as u64) as i32;
+        if c == 13 || c == 10 { return o; }
+        if c == 32 || c == 47 { seen = seen + 1; } else if seen == which { o.push(c as u8 as char); }
+        i = i + 1;
+    }
+    o
+}
+
+fn send(client: i32, r: &Response) {
+    let mut o: String = text("");
+    o.push_str("HTTP/1.1 ");
+    o.push_str(i64_to_string(r.status as i64));
+    o.push_str(" \r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ");
+    o.push_str(i64_to_string(r.body.len() as i64));
+    o.push_str("\r\n\r\n");
+    o.push_str(r.body.as_str());
+    // 16384 is MSG_NOSIGNAL: a client that left must not end the program.
+    Net.send(client, stent.str_ptr(o.as_str()), o.len(), 16384);
+}
+
+fn number(s: &str) -> i32 {
+    let b: &[u8] = s.as_bytes();
+    let mut n: i32 = 0;
+    let mut i: usize = 0;
+    while i < b.len() { n = n * 10 + (b[i] as i32 - 48); i = i + 1; }
+    n
+}

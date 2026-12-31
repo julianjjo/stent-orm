@@ -28,6 +28,7 @@ systems language with algebraic effects and generational memory safety.
 | Connection pool for each process, on MySQL and PostgreSQL | Works, in the ORM |
 | Time limits to connect and for each statement, on MySQL and PostgreSQL | Works, in the ORM |
 | Optional log of slow queries, without their values | Works, in the ORM |
+| Guide and example to connect it to a web framework | [Written](stent/FRAMEWORKS.md) |
 | Memory that does not grow with each query, for processes that run for months | Works, in the ORM |
 | Dates, exact decimals, booleans, binary, UUID and JSON columns | Works, in the ORM |
 | Migrations: changes to the tables, applied once and in order | Works, in the ORM |
