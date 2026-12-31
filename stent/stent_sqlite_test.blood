@@ -1,5 +1,6 @@
 // Tests of stent_sqlite.blood. Run by prototype/unit.sh, which appends them to it.
 mod contract;
+mod contract_relations;
 
 fn memory() -> Sqlite {
     let mut db: Sqlite = new();
@@ -8,6 +9,13 @@ fn memory() -> Sqlite {
         Result.Err(_) => panic("could not open :memory:"),
     }
     db
+}
+
+#[test]
+fn relations_hold() {
+    let mut db: Sqlite = memory();
+    contract_relations.run(&mut db as &mut dyn Database);
+    assert_eq_int(Sq.sqlite3_close(db.db), 0);
 }
 
 #[test]

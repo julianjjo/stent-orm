@@ -557,10 +557,19 @@ pub struct Fields {
     values: Vec<Value>, // what was saved, or the row to load
     at: usize,
     bad: String, // the first column whose value did not fit
+    refused: String, // why the model cannot be used for this, or empty
+    parts: Vec<u64>, // the address of the Fields of each relation, in the order of the model
+    part: usize, // the next one to load
+    row: usize, // which row values is
+    family: Family,
 }
 
 fn fields_new(saving: bool) -> Fields {
-    Fields { saving: saving, loading: false, freeing: false, names: Vec.new(), values: Vec.new(), at: 0, bad: String.new() }
+    let f: Family = Family { table: String.new(), theirs: String.new(), ours: 0, depth: 0, rows: Vec.new(), first: 0, next: 0, child: 0 };
+    Fields {
+        saving: saving, loading: false, freeing: false, names: Vec.new(), values: Vec.new(), at: 0, bad: String.new(),
+        refused: String.new(), parts: Vec.new(), part: 0, row: 0, family: f,
+    }
 }
 
 // col and opt are functions, not methods of Fields, because Blood only checks T: Column on
@@ -630,6 +639,370 @@ impl Fields {
     fn check(&mut self, name: &str, ok: bool) {
         if !ok && self.bad.len() == 0 { self.bad = text(name); }
     }
+}
+
+// ---- Relations ----
+//
+// A find first lists the columns of the model and of the models inside it. Then it reads the rows of
+// each table, with one query for every KEYS different keys, and only then it builds the models. So
+// everything that talks to the database works with values, and does not depend on the type.
+
+// The rows of another table that belong to those of this one.
+struct Family {
+    table: String,
+    theirs: String, // the column of that table with the key, which comes first in rows
+    ours: usize,    // and where the same key is in the rows of this one
+    depth: i32,
+    rows: Vec<Vec<Value>>, // of all the parents together
+    // C arrays, with a row number plus 1, or 0 for none: the first child of each parent, and the next
+    // child of the same parent for each child.
+    first: u64,
+    next: u64,
+    child: u64, // the next one to load
+}
+
+const KEYS: usize = 500; // in one query. SQLite before 3.32 takes 999 parameters.
+const DEPTH: i32 = 8;
+
+// All the rows of another table whose column `theirs` has the value of the column `ours` of this one,
+// sorted by the first column of their model.
+// As in opt, Blood does not check that M is a Model. If it is not, using the model crashes.
+pub fn many<M: Model>(f: &mut Fields, theirs: &str, ours: &str, v: &Vec<M>) -> Vec<M> {
+    let kind: &M = only_type();
+    let two: &WithNext<M> = only_type();
+    let size: u64 = size_before(&two.next);
+    if f.saving { if v.len() > 0 { f.refuse_related(theirs); } return Vec.new(); }
+    if f.freeing {
+        let mut i: usize = 0;
+        while i < v.len() {
+            enter();
+            let c: &M = item(header(v), i, size);
+            let _blank: M = c.map(f);
+            leave();
+            i = i + 1;
+        }
+        drop_list(header(v), size);
+        return Vec.new();
+    }
+    if !f.loading {
+        if f.can_go_deeper() {
+            let part: &mut Fields = f.add_part(kind.table(), theirs, ours);
+            let _blank: M = kind.map(part);
+            f.pass_on(part);
+        }
+        return Vec.new();
+    }
+    let part: &mut Fields = f.next_part();
+    let list: &mut Vec<M> = new_list();
+    while part.next_child() {
+        enter();
+        let c: M = kind.map(part);
+        leave();
+        list.push(c);
+    }
+    f.pass_on(part);
+    settle(place(list), size);
+    let out: Vec<M> = *list;
+    forget(list);
+    out
+}
+
+// The same when there is at most one, such as the user of an order. Two are a Mismatch.
+pub fn one<M: Model>(f: &mut Fields, theirs: &str, ours: &str, v: &Option<M>) -> Option<M> {
+    let kind: &M = only_type();
+    let mut r: Option<M> = Option.None;
+    if f.saving {
+        match v { Option.Some(_) => f.refuse_related(theirs), Option.None => {} }
+        return r;
+    }
+    if f.freeing {
+        match v { Option.Some(c) => { let _blank: M = c.map(f); } Option.None => {} }
+        return r;
+    }
+    if !f.loading {
+        if f.can_go_deeper() {
+            let part: &mut Fields = f.add_part(kind.table(), theirs, ours);
+            let _blank: M = kind.map(part);
+            f.pass_on(part);
+        }
+        return r;
+    }
+    let part: &mut Fields = f.next_part();
+    if part.next_child() {
+        let c: M = kind.map(part);
+        r = Option.Some(c);
+        if part.family.child != 0 { part.check(theirs, false); }
+    }
+    f.pass_on(part);
+    r
+}
+
+fn fields_at(address: u64) -> &mut Fields {
+    let a: usize = address as usize;
+    let p: *mut Fields = @unsafe { a as *mut Fields };
+    @unsafe { p as &mut Fields }
+}
+
+impl Fields {
+    // Saving the model without them would lose them without a word.
+    fn refuse_related(&mut self, theirs: &str) {
+        set_text(&mut self.refused, join("insert and update do not save related rows, here the ones with ", theirs));
+    }
+
+    // A model with itself inside, even through others, would never end.
+    fn can_go_deeper(&mut self) -> bool {
+        if self.family.depth < DEPTH { return true; }
+        set_text(&mut self.refused, text("too many relations one inside another: does a model contain itself?"));
+        false
+    }
+
+    fn add_part(&mut self, table: &str, theirs: &str, ours: &str) -> &mut Fields {
+        let part: &mut Fields = begin_in(false, false);
+        part.family.table = text(table);
+        part.family.theirs = text(theirs);
+        // The rows of a child have the key before its own columns.
+        part.family.ours = self.names.len() + (if self.family.depth > 0 { 1 } else { 0 });
+        part.family.depth = self.family.depth + 1;
+        self.names.push(text(ours));
+        self.parts.push(place(part));
+        part
+    }
+
+    fn next_part(&mut self) -> &mut Fields {
+        let part: &mut Fields = fields_at(self.parts[self.part]);
+        self.part = self.part + 1;
+        part.loading = true;
+        self.at = self.at + 1; // the cell with the key
+        part.family.child = ptr_read_u64(part.family.first + self.row as u64 * 8);
+        part
+    }
+
+    // Its rows are not freed until the end, because several parents can have the same child.
+    fn next_child(&mut self) -> bool {
+        if self.family.child == 0 { return false; }
+        self.row = self.family.child as usize - 1;
+        self.values = self.family.rows[self.row];
+        self.at = 1; // after the key
+        self.part = 0;
+        self.family.child = ptr_read_u64(self.family.next + self.row as u64 * 8);
+        true
+    }
+
+    // An error in a child is one of the whole find.
+    fn pass_on(&mut self, part: &mut Fields) {
+        if self.bad.len() == 0 { self.bad = part.bad; part.bad = String.new(); }
+        if self.refused.len() == 0 { self.refused = part.refused; part.refused = String.new(); }
+    }
+
+    fn drop_parts(&mut self) {
+        let mut i: usize = 0;
+        while i < self.parts.len() {
+            let part: &mut Fields = fields_at(self.parts[i]);
+            part.drop_parts();
+            part.values = Vec.new(); // one of rows
+            part.clear();
+            free_text(&mut part.bad);
+            free_text(&mut part.refused);
+            free_text(&mut part.family.table);
+            free_text(&mut part.family.theirs);
+            free_table(&mut part.family.rows);
+            release(part.family.first);
+            release(part.family.next);
+            forget(part);
+            i = i + 1;
+        }
+        free_list(&self.parts);
+        self.parts = Vec.new();
+    }
+}
+
+// Reads the children of all the rows, and theirs, for the parts of f.
+fn read_parts(db: &mut dyn Database, rows: &Vec<Vec<Value>>, f: &mut Fields) -> Option<DbError> {
+    let mut i: usize = 0;
+    while i < f.parts.len() {
+        let part: &mut Fields = fields_at(f.parts[i]);
+        let mut index: Index = index_new(rows.len());
+        let mut error: Option<DbError> = Option.None;
+        let mut from: usize = 0;
+        while from < rows.len() && is_none(&error) {
+            enter();
+            error = read_children(db, rows, part, &mut index, &mut from);
+            leave();
+        }
+        if is_none(&error) { error = link(db, rows, part, &mut index); }
+        release(index.slots);
+        if is_none(&error) { error = read_parts(db, &part.family.rows, part); }
+        if !is_none(&error) { return error; }
+        i = i + 1;
+    }
+    Option.None
+}
+
+fn is_none(e: &Option<DbError>) -> bool { match e { Option.None => true, Option.Some(_) => false } }
+
+// Adds to part the children of the rows after `from`, up to KEYS different keys.
+fn read_children(db: &mut dyn Database, rows: &Vec<Vec<Value>>, part: &mut Fields, index: &mut Index, from: &mut usize) -> Option<DbError> {
+    let mut sql: Sql = sql_new(db);
+    sql.add("SELECT ");
+    sql.name(view(&part.family.theirs));
+    let mut i: usize = 0;
+    while i < part.names.len() { sql.add(", "); sql.name(view(&part.names[i])); i = i + 1; }
+    sql.add(" FROM ");
+    sql.name(view(&part.family.table));
+    sql.add(" WHERE ");
+    sql.name(view(&part.family.theirs));
+    let ours: usize = part.family.ours;
+    let mut keys: usize = 0;
+    while *from < rows.len() && keys < KEYS {
+        let row: usize = *from;
+        *from = row + 1;
+        // No child is of a parent with NULL.
+        if !is_null_value(&rows[row][ours]) && index.find(rows, ours, &rows[row][ours], row + 1) == row + 1 {
+            sql.add(if keys == 0 { " IN (" } else { ", " });
+            sql.param(&rows[row][ours]);
+            keys = keys + 1;
+        }
+    }
+    if keys == 0 { sql.clear(); return Option.None; }
+    sql.add(")");
+    if part.names.len() > 0 { sql.add(" ORDER BY "); sql.name(view(&part.names[0])); }
+    if sql.refused.len() > 0 {
+        let e: DbError = fail(db, DbError.BadQuery, view(&sql.refused), "");
+        sql.clear();
+        return Option.Some(e);
+    }
+    let answer: Result<Vec<Vec<Value>>, DbError> = db.query(view(&sql.out), &sql.params);
+    sql.clear();
+    match answer {
+        Result.Ok(found) => {
+            i = 0;
+            while i < found.len() { part.family.rows.push(found[i]); i = i + 1; }
+            free_list(&found);
+            Option.None
+        }
+        Result.Err(e) => Option.Some(e),
+    }
+}
+
+fn is_null_value(v: &Value) -> bool { match v { Value.Null => true, _ => false } }
+
+// Fills first and next, from the last child to the first so that they stay in order.
+fn link(db: &mut dyn Database, rows: &Vec<Vec<Value>>, part: &mut Fields, index: &mut Index) -> Option<DbError> {
+    let first: u64 = numbers(rows.len());
+    let next: u64 = numbers(part.family.rows.len());
+    part.family.first = first;
+    part.family.next = next;
+    let ours: usize = part.family.ours;
+    let mut lost: bool = false;
+    let mut c: usize = part.family.rows.len();
+    while c > 0 {
+        enter();
+        let parent: usize = index.find(rows, ours, &part.family.rows[c - 1][0], 0);
+        leave();
+        if parent == 0 { lost = true; }
+        else {
+            let slot: u64 = first + (parent as u64 - 1) * 8;
+            ptr_write_u64(next + (c as u64 - 1) * 8, ptr_read_u64(slot));
+            ptr_write_u64(slot, c as u64);
+        }
+        c = c - 1;
+    }
+    // The other parents with the same key.
+    let mut r: usize = 0;
+    while r < rows.len() {
+        enter();
+        if !is_null_value(&rows[r][ours]) {
+            let same: usize = index.find(rows, ours, &rows[r][ours], 0);
+            if same > 0 { ptr_write_u64(first + r as u64 * 8, ptr_read_u64(first + (same as u64 - 1) * 8)); }
+        }
+        leave();
+        r = r + 1;
+    }
+    if !lost { return Option.None; }
+    // Such as `a` and `A` in MySQL. Leaving the child out would look as if it did not exist.
+    Option.Some(fail(db, DbError.Mismatch, "a related row has its key written in another way or type, in column ", view(&part.family.theirs)))
+}
+
+// An array of zeros.
+fn numbers(n: usize) -> u64 {
+    let at: u64 = c_alloc(n as u64 * 8);
+    if at == 0 { panic("out of memory"); }
+    at
+}
+
+// A hash table from each key to the number, plus 1, of the first row that has it.
+struct Index { slots: u64, size: u64 }
+
+fn index_new(rows: usize) -> Index {
+    let mut size: u64 = 16;
+    while size < rows as u64 * 2 { size = size * 2; }
+    Index { slots: numbers(size as usize), size: size }
+}
+
+impl Index {
+    // 0 if no row has that key. If `new` is not 0, it is added as the row that has it.
+    fn find(&mut self, rows: &Vec<Vec<Value>>, column: usize, key: &Value, new: usize) -> usize {
+        let mut i: u64 = hash(key) % self.size;
+        loop {
+            let slot: u64 = self.slots + i * 8;
+            let row: usize = ptr_read_u64(slot) as usize;
+            if row == 0 {
+                ptr_write_u64(slot, new as u64);
+                return new;
+            }
+            if same_key(&rows[row - 1][column], key) { return row; }
+            i = (i + 1) % self.size;
+        }
+        0
+    }
+}
+
+// FNV-1a.
+fn mix(h: u64, n: u64) -> u64 { ((h ^ n) & 4294967295) * 16777619 & 4294967295 }
+fn mix_number(n: i64) -> u64 {
+    let u: u64 = n as u64;
+    let mut h: u64 = 2166136261;
+    let mut shift: u64 = 0;
+    while shift < 64 { h = mix(h, u >> shift & 255); shift = shift + 8; }
+    h
+}
+fn mix_bytes(at: u64, n: u64) -> u64 {
+    let mut h: u64 = 2166136261;
+    let mut i: u64 = 0;
+    while i < n { h = mix(h, ptr_read_u8(at + i) as u64); i = i + 1; }
+    h
+}
+fn hash(v: &Value) -> u64 {
+    match v {
+        Value.Int(i) => mix_number(i),
+        Value.Timestamp(micros) => mix_number(micros),
+        Value.Date(days) => mix_number(days as i64),
+        Value.Uuid(high, low) => mix(mix_number(high), mix_number(low)),
+        Value.Decimal(units, _) => mix_number(units),
+        Value.Text(s) => mix_bytes(ptr_read_u64(header(&s)), s.len() as u64),
+        Value.Bytes(b) => mix_bytes(ptr_read_u64(header(&b)), b.len() as u64),
+        _ => 0,
+    }
+}
+
+fn same_key(a: &Value, b: &Value) -> bool {
+    match a {
+        Value.Int(x) => match b { Value.Int(y) => x == y, _ => false },
+        Value.Timestamp(x) => match b { Value.Timestamp(y) => x == y, _ => false },
+        Value.Date(x) => match b { Value.Date(y) => x == y, _ => false },
+        Value.Text(x) => match b { Value.Text(y) => view(&x) == view(&y), _ => false },
+        Value.Bytes(x) => match b { Value.Bytes(y) => same_bytes(&x, &y), _ => false },
+        Value.Uuid(high, low) => match b { Value.Uuid(high2, low2) => high == high2 && low == low2, _ => false },
+        // For the integers that some databases keep as NUMERIC.
+        Value.Decimal(units, scale) => match b { Value.Decimal(units2, scale2) => units == units2 && scale == scale2, _ => false },
+        _ => false, // nobody uses a Float as a key, and link makes it an error
+    }
+}
+fn same_bytes(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i: usize = 0;
+    while i < a.len() { if a[i] != b[i] { return false; } i = i + 1; }
+    true
 }
 
 // Blood cannot call T.function() on a type parameter, only a method on a value. This makes a
@@ -938,6 +1311,7 @@ impl Sql {
         }
         self.add(")");
         f.clear();
+        if f.refused.len() > 0 { set_text(&mut self.refused, f.refused); f.refused = String.new(); }
     }
 }
 
@@ -1156,6 +1530,9 @@ fn read_rows(db: &mut dyn Database, table: &str, cols: &mut Fields, q: &Query) -
         i = i + 1;
     }
     cols.clear();
+    r.row.parts = cols.parts;
+    cols.parts = Vec.new();
+    if cols.refused.len() > 0 { set_text(&mut sql.refused, cols.refused); cols.refused = String.new(); }
     sql.add(" FROM ");
     sql.name(table);
     sql.conditions(q);
@@ -1176,7 +1553,11 @@ fn read_rows(db: &mut dyn Database, table: &str, cols: &mut Fields, q: &Query) -
     } else {
         let answer: Result<Vec<Vec<Value>>, DbError> = db.query(view(&sql.out), &sql.params);
         match answer {
-            Result.Ok(rows) => { r.rows = rows; }
+            Result.Ok(rows) => {
+                r.rows = rows;
+                r.error = read_parts(db, &r.rows, &mut r.row);
+                if !is_none(&r.error) { free_table(&mut r.rows); }
+            }
             Result.Err(e) => { r.error = Option.Some(e); }
         }
     }
@@ -1193,12 +1574,15 @@ impl Rows {
         if self.at >= self.rows.len() { return false; }
         self.row.values = self.rows[self.at];
         self.row.at = 0;
+        self.row.row = self.at;
+        self.row.part = 0;
         self.at = self.at + 1;
         true
     }
 
     fn finish(&mut self, db: &mut dyn Database) -> Option<DbError> {
         free_list(&self.rows);
+        self.row.drop_parts();
         if self.row.bad.len() > 0 {
             self.error = Option.Some(fail(db, DbError.Mismatch, "the value does not fit the model in column ", view(&self.row.bad)));
             free_text(&mut self.row.bad);
@@ -1247,6 +1631,7 @@ fn update_fields(db: &mut dyn Database, table: &str, f: &mut Fields, q: &Query) 
         i = i + 1;
     }
     f.clear();
+    if f.refused.len() > 0 { set_text(&mut sql.refused, f.refused); f.refused = String.new(); }
     if has_order(q) { set_text(&mut sql.refused, text("update takes no order or limit")); }
     sql.conditions(q);
     run(db, &mut sql)

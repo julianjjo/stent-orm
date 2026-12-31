@@ -1,0 +1,379 @@
+// What `many` and `one` must do on every database. Each driver's tests run all of it. How many queries
+// they take is in stent_test.blood, and everything that is not a relation in contract.blood.
+
+mod stent;
+mod contract;
+use stent.{Database, Dialect, DbError, Uuid, Model, Fields, Query, text, col, opt, many, one, all, eq};
+use contract.{sql, error_name};
+
+// A shop: users have orders, and orders have lines. A user also has a nick, which can be NULL, and
+// badges that belong to it by that nick.
+struct Buyer { id: i64, name: String }
+impl Model for Buyer {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> Buyer { Buyer { id: col(f, "id", &self.id), name: col(f, "name", &self.name) } }
+}
+struct Line { what: String, pieces: Option<i64> }
+impl Model for Line {
+    fn table(&self) -> &str { "order_lines" }
+    fn map(&self, f: &mut Fields) -> Line { Line { what: col(f, "what", &self.what), pieces: opt(f, "pieces", &self.pieces) } }
+}
+struct Order { id: i64, buyer: Option<Buyer>, lines: Vec<Line>, total: i64 }
+impl Model for Order {
+    fn table(&self) -> &str { "orders" }
+    fn map(&self, f: &mut Fields) -> Order {
+        Order {
+            id: col(f, "id", &self.id),
+            // In the middle, so that a cell out of place is noticed.
+            buyer: one(f, "id", "user_id", &self.buyer),
+            lines: many(f, "order_id", "id", &self.lines),
+            total: col(f, "total", &self.total),
+        }
+    }
+}
+struct Badge { what: String }
+impl Model for Badge {
+    fn table(&self) -> &str { "badges" }
+    fn map(&self, f: &mut Fields) -> Badge { Badge { what: col(f, "what", &self.what) } }
+}
+// It has neither of the columns that its relations use.
+struct Customer { orders: Vec<Order>, name: String, badges: Vec<Badge> }
+impl Model for Customer {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> Customer {
+        Customer {
+            orders: many(f, "user_id", "id", &self.orders),
+            name: col(f, "name", &self.name),
+            badges: many(f, "nick", "nick", &self.badges),
+        }
+    }
+}
+
+// With a UUID as the key.
+struct Note { what: String }
+impl Model for Note {
+    fn table(&self) -> &str { "notes" }
+    fn map(&self, f: &mut Fields) -> Note { Note { what: col(f, "what", &self.what) } }
+}
+struct Page { id: Uuid, notes: Vec<Note> }
+impl Model for Page {
+    fn table(&self) -> &str { "pages" }
+    fn map(&self, f: &mut Fields) -> Page { Page { id: col(f, "id", &self.id), notes: many(f, "page_id", "id", &self.notes) } }
+}
+
+// Models that must fail.
+struct OrderAsText { total: String }
+impl Model for OrderAsText {
+    fn table(&self) -> &str { "orders" }
+    fn map(&self, f: &mut Fields) -> OrderAsText { OrderAsText { total: col(f, "total", &self.total) } }
+}
+struct WrongChild { name: String, orders: Vec<OrderAsText> }
+impl Model for WrongChild {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> WrongChild {
+        WrongChild { name: col(f, "name", &self.name), orders: many(f, "user_id", "id", &self.orders) }
+    }
+}
+struct OneOrder { id: i64, order: Option<Total> }
+struct Total { total: i64 }
+impl Model for Total {
+    fn table(&self) -> &str { "orders" }
+    fn map(&self, f: &mut Fields) -> Total { Total { total: col(f, "total", &self.total) } }
+}
+impl Model for OneOrder {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> OneOrder { OneOrder { id: col(f, "id", &self.id), order: one(f, "user_id", "id", &self.order) } }
+}
+struct NoColumn { id: i64, orders: Vec<Total> }
+impl Model for NoColumn {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> NoColumn { NoColumn { id: col(f, "id", &self.id), orders: many(f, "nope", "id", &self.orders) } }
+}
+struct EvilKey { id: i64, orders: Vec<Total> }
+impl Model for EvilKey {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> EvilKey { EvilKey { id: col(f, "id", &self.id), orders: many(f, "user_id\" = 1; --", "id", &self.orders) } }
+}
+struct EvilOwn { id: i64, orders: Vec<Total> }
+impl Model for EvilOwn {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> EvilOwn { EvilOwn { id: col(f, "id", &self.id), orders: many(f, "user_id", "id`; --", &self.orders) } }
+}
+struct Endless { id: i64, more: Vec<Endless> }
+impl Model for Endless {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> Endless { Endless { id: col(f, "id", &self.id), more: many(f, "id", "id", &self.more) } }
+}
+
+pub fn run(db: &mut dyn Database) {
+    // First, because the memory that the others free would hide what this one does not.
+    println_str("relations memory"); memory(db);
+    println_str("nested"); nested(db);
+    println_str("no children"); no_children(db);
+    println_str("UUID keys"); uuid_keys(db);
+    println_str("bad relations"); bad_relations(db);
+    println_str("not saved"); not_saved(db);
+    println_str("many parents"); many_parents(db);
+}
+
+fn tables(db: &mut dyn Database) {
+    sql(db, "DROP TABLE IF EXISTS users");
+    sql(db, "DROP TABLE IF EXISTS orders");
+    sql(db, "DROP TABLE IF EXISTS order_lines");
+    sql(db, "DROP TABLE IF EXISTS badges");
+    sql(db, "CREATE TEMPORARY TABLE users(id BIGINT PRIMARY KEY, name VARCHAR(50) NOT NULL, nick VARCHAR(50))");
+    sql(db, "CREATE TEMPORARY TABLE orders(id BIGINT PRIMARY KEY, user_id BIGINT, total BIGINT NOT NULL)");
+    sql(db, "CREATE TEMPORARY TABLE order_lines(order_id BIGINT NOT NULL, what VARCHAR(50) NOT NULL, pieces BIGINT)");
+    sql(db, "CREATE TEMPORARY TABLE badges(nick VARCHAR(50), what VARCHAR(50) NOT NULL)");
+    // Bob has nothing. Order 14 is of nobody, and 15 of a user that does not exist.
+    sql(db, "INSERT INTO users VALUES (1, 'Ana', 'ñandú'), (2, 'Bob', NULL), (3, 'Eva', 'eva')");
+    sql(db, "INSERT INTO orders VALUES (12, 1, 5), (10, 1, 7), (13, 3, 9), (11, 1, 8), (14, NULL, 1), (15, 99, 2)");
+    sql(db, "INSERT INTO order_lines VALUES (10, 'lamp', 2), (13, 'cup', 1), (10, 'desk', NULL), (77, 'lost', 1)");
+    sql(db, "INSERT INTO badges VALUES ('eva', 'new'), ('ñandú', 'gold'), (NULL, 'nobody'), ('ñandú', 'early')");
+}
+
+fn put_order(out: &mut String, o: &Order) {
+    let id: &str = i64_to_string(o.id);
+    out.push_str(id);
+    stent.release(stent.addr_of(stent.str_ptr(id)));
+    out.push(':');
+    match &o.buyer { Option.Some(b) => out.push_str(stent.view(&b.name)), Option.None => out.push('-') }
+    if o.total < 1 || o.total > 9 { out.push('!'); }
+    for l in &o.lines {
+        out.push('+');
+        out.push_str(stent.view(&l.what));
+        match &l.pieces { Option.Some(_) => {} Option.None => out.push('?') }
+    }
+    out.push(' ');
+}
+
+fn customers(db: &mut dyn Database, q: &Query) -> String {
+    let mut out: String = String.new();
+    let r: Result<Vec<Customer>, DbError> = stent.find(db, q);
+    match r {
+        Result.Err(_) => { println_str(db.message().as_str()); panic("error in find") }
+        Result.Ok(rows) => {
+            let mut all: Vec<Customer> = rows;
+            for c in &all {
+                out.push_str(stent.view(&c.name));
+                out.push('(');
+                for o in &c.orders { put_order(&mut out, o); }
+                for b in &c.badges { out.push_str(stent.view(&b.what)); out.push(' '); }
+                out.push(')');
+            }
+            stent.free_rows(&mut all);
+            assert_eq_usize(all.len(), 0);
+        }
+    }
+    out
+}
+
+fn orders(db: &mut dyn Database, q: &Query) -> String {
+    let mut out: String = String.new();
+    let r: Result<Vec<Order>, DbError> = stent.find(db, q);
+    match r {
+        Result.Err(_) => { println_str(db.message().as_str()); panic("error in find") }
+        Result.Ok(rows) => {
+            let mut all: Vec<Order> = rows;
+            for o in &all { put_order(&mut out, o); }
+            stent.free_rows(&mut all);
+        }
+    }
+    out
+}
+
+fn nested(db: &mut dyn Database) {
+    tables(db);
+    let mut q: Query = all();
+    q.order_by("id");
+    // Children come sorted by the first column of their model.
+    let every: &str = "Ana(10:Ana+desk?+lamp 11:Ana 12:Ana early gold )Bob()Eva(13:Eva+cup new )";
+    assert_eq_str(customers(db, &q).as_str(), every);
+    // The limit is of parents, and does not cut their children.
+    q.limit(1);
+    assert_eq_str(customers(db, &q).as_str(), "Ana(10:Ana+desk?+lamp 11:Ana 12:Ana early gold )");
+    // Three orders of the same user get a copy each. The key can be NULL, or of nobody.
+    let mut by_total: Query = all();
+    by_total.order_by_desc("total");
+    assert_eq_str(orders(db, &by_total).as_str(), "13:Eva+cup 11:Ana 10:Ana+desk?+lamp 12:Ana 15:- 14:- ");
+}
+
+fn no_children(db: &mut dyn Database) {
+    tables(db);
+    let mut nobody: Query = all();
+    nobody.filter(eq("id", &50));
+    assert_eq_str(customers(db, &nobody).as_str(), "");
+    // All the keys are NULL.
+    let mut bob: Query = all();
+    bob.filter(eq("id", &2));
+    assert_eq_str(customers(db, &bob).as_str(), "Bob()");
+}
+
+fn uuid_keys(db: &mut dyn Database) {
+    let kind: &str = match db.dialect() { Dialect.Postgres => "UUID", _ => "CHAR(36)" };
+    sql(db, "DROP TABLE IF EXISTS pages");
+    sql(db, "DROP TABLE IF EXISTS notes");
+    sql(db, stent.join(stent.join("CREATE TEMPORARY TABLE pages(id ", kind).as_str(), " PRIMARY KEY)").as_str());
+    sql(db, stent.join(stent.join("CREATE TEMPORARY TABLE notes(page_id ", kind).as_str(), ", what VARCHAR(50) NOT NULL)").as_str());
+    sql(db, "INSERT INTO pages VALUES ('00000000-0000-0000-0000-0000000000ff'), ('fedcba98-7654-3210-8000-abcdef012345')");
+    sql(db, "INSERT INTO notes VALUES ('fedcba98-7654-3210-8000-abcdef012345', 'b'), ('fedcba98-7654-3210-8000-abcdef012345', 'a')");
+    let mut q: Query = all();
+    q.order_by("id");
+    let r: Result<Vec<Page>, DbError> = stent.find(db, &q);
+    match r {
+        Result.Err(_) => { println_str(db.message().as_str()); panic("error in find") }
+        Result.Ok(pages) => {
+            assert_eq_usize(pages.len(), 2);
+            assert_eq_usize(pages[0].notes.len(), 0);
+            assert_eq_usize(pages[1].notes.len(), 2);
+            assert_eq_str(pages[1].notes[0].what.as_str(), "a");
+        }
+    }
+}
+
+fn outcome<M: Model>(r: Result<Vec<M>, DbError>) -> &str {
+    match r { Result.Ok(_) => "ok", Result.Err(e) => error_name(e) }
+}
+fn wrong_child(db: &mut dyn Database) -> &str { let r: Result<Vec<WrongChild>, DbError> = stent.find(db, &all()); outcome(r) }
+fn one_order(db: &mut dyn Database, q: &Query) -> &str { let r: Result<Vec<OneOrder>, DbError> = stent.find(db, q); outcome(r) }
+
+fn bad_relations(db: &mut dyn Database) {
+    tables(db);
+    assert_eq_str(wrong_child(db), "mismatch");
+    assert_eq_str(db.message().as_str(), "the value does not fit the model in column total");
+    // Ana has three orders, and Eva one.
+    assert_eq_str(one_order(db, &all()), "mismatch");
+    assert_eq_str(db.message().as_str(), "the value does not fit the model in column user_id");
+    let mut eva: Query = all();
+    eva.filter(eq("id", &3));
+    assert_eq_str(one_order(db, &eva), "ok");
+    let no_column: Result<Vec<NoColumn>, DbError> = stent.find(db, &all());
+    assert_eq_str(outcome(no_column), "other");
+    let evil: Result<Vec<EvilKey>, DbError> = stent.find(db, &all());
+    assert_eq_str(outcome(evil), "bad query");
+    let evil2: Result<Vec<EvilOwn>, DbError> = stent.find(db, &all());
+    assert_eq_str(outcome(evil2), "bad query");
+    let endless: Result<Vec<Endless>, DbError> = stent.find(db, &all());
+    assert_eq_str(outcome(endless), "bad query");
+    assert_eq_str(db.message().as_str(), "too many relations one inside another: does a model contain itself?");
+    // And the connection still works.
+    let mut q: Query = all();
+    q.filter(eq("id", &3));
+    assert_eq_str(customers(db, &q).as_str(), "Eva(13:Eva+cup new )");
+}
+
+// Only for databases that take them as equal.
+pub fn keys_in_other_letters(db: &mut dyn Database) {
+    tables(db);
+    sql(db, "INSERT INTO badges VALUES ('EVA', 'loud')");
+    let r: Result<Vec<Customer>, DbError> = stent.find(db, &all());
+    assert_eq_str(outcome(r), "mismatch");
+    assert_eq_str(db.message().as_str(), "a related row has its key written in another way or type, in column nick");
+}
+
+fn code(r: Result<i64, DbError>) -> &str { match r { Result.Ok(_) => "ok", Result.Err(e) => error_name(e) } }
+
+// Saving a model with children inside would lose them.
+fn not_saved(db: &mut dyn Database) {
+    tables(db);
+    let mut c: Customer = Customer { orders: Vec.new(), name: text("Zoe"), badges: Vec.new() };
+    let mut ana: Query = all();
+    ana.filter(eq("id", &1));
+    assert_eq_str(code(stent.update(db, &c, &ana)), "ok"); // without children it is a model like any other
+    assert_eq_i64(sql(db, "UPDATE users SET name = 'Ana' WHERE name = 'Zoe'"), 1);
+    c.badges.push(Badge { what: text("x") });
+    assert_eq_str(code(stent.update(db, &c, &ana)), "bad query");
+    assert_eq_str(db.message().as_str(), "insert and update do not save related rows, here the ones with nick");
+    assert_eq_i64(sql(db, "UPDATE users SET name = 'Ana' WHERE name = 'Zoe'"), 0);
+    let mut o: OneOrder = OneOrder { id: 60, order: Option.Some(Total { total: 1 }) };
+    assert_eq_str(code(stent.insert(db, &o)), "bad query");
+    assert_eq_str(code(stent.insert_id(db, &o, "id")), "bad query");
+    // Nor any of the others that go with it.
+    let mut both: Vec<OneOrder> = Vec.new();
+    both.push(OneOrder { id: 61, order: Option.None });
+    both.push(o);
+    assert_eq_str(code(stent.insert_many(db, &both)), "bad query");
+    assert_eq_i64(sql(db, "DELETE FROM users WHERE id >= 60"), 0);
+}
+
+// More than what fits in the parameters of one query, on any of the databases.
+fn many_parents(db: &mut dyn Database) {
+    tables(db);
+    sql(db, "DELETE FROM users");
+    sql(db, "DELETE FROM orders");
+    sql(db, "INSERT INTO users VALUES (0, 'u', NULL)");
+    sql(db, "INSERT INTO orders VALUES (0, 0, 1)");
+    // MySQL cannot read a temporary table while it writes to it.
+    sql(db, "DROP TABLE IF EXISTS copied");
+    sql(db, "CREATE TEMPORARY TABLE copied(id BIGINT)");
+    let mut n: i64 = 1;
+    while n < 40000 {
+        let step: String = text(i64_to_string(n));
+        sql(db, "DELETE FROM copied");
+        sql(db, "INSERT INTO copied SELECT id FROM users");
+        sql(db, stent.join(stent.join("INSERT INTO users SELECT id + ", step.as_str()).as_str(), ", 'u', NULL FROM copied").as_str());
+        n = n * 2;
+    }
+    // Two orders for each user with an even id.
+    sql(db, "INSERT INTO orders SELECT id + 1000000, id, 2 FROM users WHERE id % 2 = 0");
+    sql(db, "INSERT INTO orders SELECT id + 2000000, id, 3 FROM users WHERE id % 2 = 0");
+    sql(db, "DELETE FROM orders WHERE id = 0");
+    let mut q: Query = all();
+    q.order_by("id");
+    let r: Result<Vec<Totals>, DbError> = stent.find(db, &q);
+    match r {
+        Result.Err(_) => { println_str(db.message().as_str()); panic("error in find") }
+        Result.Ok(rows) => {
+            let mut users: Vec<Totals> = rows;
+            assert_eq_usize(users.len(), n as usize);
+            let mut i: usize = 0;
+            while i < users.len() {
+                let u: &Totals = &users[i];
+                let want: usize = if i % 2 == 0 { 2 } else { 0 };
+                if u.id != i as i64 || u.orders.len() != want { println_i64(u.id); panic("wrong children"); }
+                if want == 2 && (u.orders[0].id != u.id + 1000000 || u.orders[1].total != 3) { println_i64(u.id); panic("not its children"); }
+                i = i + 1;
+            }
+            stent.free_rows(&mut users);
+        }
+    }
+}
+struct IdTotal { id: i64, total: i64 }
+impl Model for IdTotal {
+    fn table(&self) -> &str { "orders" }
+    fn map(&self, f: &mut Fields) -> IdTotal { IdTotal { id: col(f, "id", &self.id), total: col(f, "total", &self.total) } }
+}
+struct Totals { id: i64, orders: Vec<IdTotal> }
+impl Model for Totals {
+    fn table(&self) -> &str { "users" }
+    fn map(&self, f: &mut Fields) -> Totals { Totals { id: col(f, "id", &self.id), orders: many(f, "user_id", "id", &self.orders) } }
+}
+
+fn request(db: &mut dyn Database, q: &Query) {
+    let a: String = customers(db, q);
+    assert(a.len() > 0);
+    stent.free_buffer(&a);
+    wrong_child(db);
+    one_order(db, q);
+    let endless: Result<Vec<Endless>, DbError> = stent.find(db, q);
+    outcome(endless);
+    let evil: Result<Vec<EvilKey>, DbError> = stent.find(db, q);
+    outcome(evil);
+    let no_column: Result<Vec<NoColumn>, DbError> = stent.find(db, q);
+    outcome(no_column);
+}
+fn requests(db: &mut dyn Database, q: &Query, n: i64) {
+    let mut i: i64 = 0;
+    while i < n { stent.enter(); request(db, q); stent.leave(); i = i + 1; }
+}
+
+fn memory(db: &mut dyn Database) {
+    tables(db);
+    let mut q: Query = all();
+    requests(db, &q, 100);
+    let before: i64 = contract.pages();
+    requests(db, &q, 1500);
+    let grown: i64 = (contract.pages() - before) * 4;
+    print_str("  1500 requests: "); print_i64(grown); println_str(" KiB more");
+    assert(grown < 600);
+}

@@ -1,6 +1,7 @@
 // Tests of stent_mysql.blood, against the server of compose.yml. Run by prototype/unit.sh,
 // which appends them to it.
 mod contract;
+mod contract_relations;
 
 fn connected() -> Mysql {
     let mut db: Mysql = new();
@@ -9,6 +10,22 @@ fn connected() -> Mysql {
         Result.Err(_) => { println_str(db.error.as_str()); panic("could not connect") }
     }
     db
+}
+
+#[test]
+fn relations_hold() {
+    let mut db: Mysql = connected();
+    contract_relations.run(&mut db as &mut dyn Database);
+    db.close();
+}
+
+// They are the same for MySQL, but giving the child to a parent would be a guess.
+#[test]
+fn a_key_in_other_letters_is_an_error_and_not_a_missing_child() {
+    let mut db: Mysql = connected();
+    let d: &mut dyn Database = &mut db as &mut dyn Database;
+    contract_relations.keys_in_other_letters(d);
+    db.close();
 }
 
 #[test]

@@ -31,7 +31,7 @@ systems language with algebraic effects and generational memory safety.
 | Memory that does not grow with each query, for processes that run for months | Works, in the ORM |
 | Dates, exact decimals, booleans, binary, UUID and JSON columns | Works, in the ORM |
 | Migrations: changes to the tables, applied once and in order | Works, in the ORM |
-| Relations | Planned |
+| Relations, such as a user with their orders, without a query for each one | Works, in the ORM |
 | A package you can import | Not possible yet: Blood has no packages, so you copy the files |
 
 ## The ORM

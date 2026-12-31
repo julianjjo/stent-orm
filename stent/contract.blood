@@ -798,7 +798,7 @@ bridge "C" Files {
 }
 
 // How much memory the process has, in pages of 4 KiB.
-fn pages() -> i64 {
+pub fn pages() -> i64 {
     let path: &str = "/proc/self/statm\0";
     let mode: &str = "r\0";
     let f: *mut u8 = Files.fopen(@unsafe { path as *const u8 }, @unsafe { mode as *const u8 });

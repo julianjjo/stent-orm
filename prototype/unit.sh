@@ -39,6 +39,8 @@ for suite in "$@"; do
         echo '    99'
         echo '}'
     } >"unit_$suite.blood"
+    # Only the ORM has it, and says there why.
+    if [ -f check_calls.sh ]; then bash check_calls.sh "unit_$suite.blood"; fi
     /opt/blood/blood build --no-cache --no-parallel "unit_$suite.blood" >build.log 2>&1 || { cat build.log; exit 1; }
     # (--no-parallel: see stent/test.sh.)
     # Blood leaves some calls without a location, and clang then drops all of them: use line 0.

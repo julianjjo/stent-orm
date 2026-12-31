@@ -41,7 +41,7 @@ services:
       PGUSER: stent
       PGPASSWORD: stent
       MIN_COVERAGE: 90
-      SKIP_COVERAGE: contract.blood
+      SKIP_COVERAGE: contract.blood contract_relations.blood
     depends_on:
       mysql: { condition: service_healthy }
       postgres: { condition: service_healthy }
